@@ -32,7 +32,7 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Our replacement shaders, before the title starts.
-    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    crate::guarded::open()?;
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = larp_loader::load(&prepared, &images)?;
@@ -289,7 +289,9 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::record_room::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -297,6 +299,9 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Hair in the sun's hair tile shadows (LARP_HAIR_TILE_SHADOWS=off leaves it out); the
+    // title's bytes are compared first. No title thread runs yet.
+    crate::hair::install(image.base(), image.info().size_of_image as usize);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -409,6 +414,22 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
             }
         }
     }
+    // FSR Ray Regeneration: whether this device runs AMD's denoiser
+    // (RDNA 4 and later). Asked for only.
+    if larp_hle::rayregen::asked() {
+        match larp_hle::rayregen::prepare() {
+            Ok(line) => println!("dlss           FSR Ray Regeneration: {line}"),
+            Err(why) => println!("dlss           FSR Ray Regeneration not there: {why}"),
+        }
+    }
+    // Neural rendering on FSR's or XeSS's output. Asked for only; it can also be
+    // turned on later, in the menu.
+    if larp_hle::nr::asked() {
+        match larp_hle::nr::prepare() {
+            Ok(line) => println!("nr             {line}"),
+            Err(why) => println!("nr             not there: {why}"),
+        }
+    }
     if !ready {
         crate::hooks::upscaler_fallback(image.base(), &mode);
         not_used("none of DLSS, FSR and XeSS is there");
@@ -445,6 +466,94 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
     // filters causes car-window red/salmon reflection artifacts and up to
     // 16-34% reflective-scene GPU regressions (PR #930 A/B). Explicit opt-in
     // remains available via `LARP_TITLE_DENOISERS=0` or `=reflections`.
+    //
+    // Kittycar: `LARP_REFLECTION_DENOISE=1` (boost) or `strong` increases the
+    // title's reflection spatial filter blur passes and temporal history length
+    // (default in game exe: hist_1=8, hist_2=2) to clean blotchy car paint and
+    // glass reflections on AMD without Ray Reconstruction or higher presets.
+    let denoise_boost = std::env::var("LARP_REFLECTION_DENOISE").unwrap_or_default();
+    let denoise_boost = denoise_boost.trim();
+    if denoise_boost == "1"
+        || denoise_boost.eq_ignore_ascii_case("boost")
+        || denoise_boost.eq_ignore_ascii_case("on")
+        || denoise_boost.eq_ignore_ascii_case("strong")
+    {
+        let strong = denoise_boost.eq_ignore_ascii_case("strong");
+        const BOOST_PATCHES: [larp_game::CodePatch; 4] = [
+            larp_game::CodePatch {
+                name: "reflections: spatial filter force on",
+                rva: 0x15e_b674,
+                expect: &[0x0f, 0x97, 0x05, 0xdd, 0x28, 0x56, 0x05],
+                write: &[0xc6, 0x05, 0xdd, 0x28, 0x56, 0x05, 0x01],
+            },
+            larp_game::CodePatch {
+                name: "reflections: blur count boost",
+                rva: 0x1ee_d726,
+                expect: &[0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00],
+                write: &[0xb9, 0x03, 0x00, 0x00, 0x00, 0x90],
+            },
+            larp_game::CodePatch {
+                name: "reflections: history length 1 boost",
+                rva: 0x358_e470,
+                expect: &[0x8b, 0x0d, 0xd6, 0xfa, 0x5b, 0x03],
+                write: &[0xb9, 0x10, 0x00, 0x00, 0x00, 0x90],
+            },
+            larp_game::CodePatch {
+                name: "reflections: history length 2 boost",
+                rva: 0x358_e486,
+                expect: &[0x8b, 0x35, 0xc4, 0xfa, 0x5b, 0x03],
+                write: &[0xbe, 0x08, 0x00, 0x00, 0x00, 0x90],
+            },
+        ];
+        const STRONG_PATCHES: [larp_game::CodePatch; 4] = [
+            larp_game::CodePatch {
+                name: "reflections: spatial filter force on",
+                rva: 0x15e_b674,
+                expect: &[0x0f, 0x97, 0x05, 0xdd, 0x28, 0x56, 0x05],
+                write: &[0xc6, 0x05, 0xdd, 0x28, 0x56, 0x05, 0x01],
+            },
+            larp_game::CodePatch {
+                name: "reflections: blur count boost",
+                rva: 0x1ee_d726,
+                expect: &[0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00],
+                write: &[0xb9, 0x05, 0x00, 0x00, 0x00, 0x90],
+            },
+            larp_game::CodePatch {
+                name: "reflections: history length 1 boost",
+                rva: 0x358_e470,
+                expect: &[0x8b, 0x0d, 0xd6, 0xfa, 0x5b, 0x03],
+                write: &[0xb9, 0x18, 0x00, 0x00, 0x00, 0x90],
+            },
+            larp_game::CodePatch {
+                name: "reflections: history length 2 boost",
+                rva: 0x358_e486,
+                expect: &[0x8b, 0x35, 0xc4, 0xfa, 0x5b, 0x03],
+                write: &[0xbe, 0x0c, 0x00, 0x00, 0x00, 0x90],
+            },
+        ];
+        let (blur, h1, h2): (u8, u8, u8) = if strong { (5, 24, 12) } else { (3, 16, 8) };
+        let boost_patches: &[larp_game::CodePatch] = if strong { &STRONG_PATCHES } else { &BOOST_PATCHES };
+        let mut boosted = 0usize;
+        for p in boost_patches {
+            // SAFETY: checked `expect` bytes inside the mapped title image before title threads start.
+            match unsafe { larp_loader::patch(base + p.rva, p.expect, p.write) } {
+                Ok(()) => boosted += 1,
+                Err(e) => tracing::warn!(patch = p.name, rva = format_args!("{:#x}", p.rva), "LARP_REFLECTION_DENOISE: patch skipped: {e}"),
+            }
+        }
+        if boosted > 0 {
+            tracing::info!(
+                mode = if strong { "strong" } else { "boost" },
+                blur,
+                history1 = h1,
+                history2 = h2,
+                patched = boosted,
+                "reflection denoiser boosted (LARP_REFLECTION_DENOISE)"
+            );
+            println!("kittycar       reflection denoiser boosted (blur={blur}, hist={h1}/{h2}, patched={boosted})");
+        }
+        return;
+    }
     let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "0" {
         ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
     } else if setting.eq_ignore_ascii_case("reflections") {

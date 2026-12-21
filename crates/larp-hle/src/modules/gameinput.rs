@@ -43,7 +43,9 @@ pub(crate) use mnk::aim_settings;
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
+mod record;
 mod script;
+pub(crate) mod sticks;
 mod sdl;
 mod stats;
 
@@ -76,6 +78,22 @@ const LEFT_SHOULDER: u32 = 0x400;
 const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
+
+fn map_face_buttons(buttons: u32, swap: bool) -> u32 {
+    if !swap {
+        return buttons;
+    }
+    let other = buttons & !(A | B | X | Y);
+    other | ((buttons & (A | X)) << 1) | ((buttons & (B | Y)) >> 1)
+}
+
+#[test]
+fn face_buttons_follow_controller_layout() {
+    for (input, swapped) in [(A, B), (B, A), (X, Y), (Y, X), (A | B | X, A | B | Y)] {
+        assert_eq!(map_face_buttons(input | UP, false), input | UP);
+        assert_eq!(map_face_buttons(input | UP, true), swapped | UP);
+    }
+}
 
 /// Host pad slots: what the host's source lists, joined into [`PAD`].
 const PADS: usize = 4;
@@ -393,6 +411,39 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The performance advisor's key (`larp_gpu::overlay::advisor::hotkey`):
+/// a press dismisses the alert shown for the rest of the session, or with
+/// `perf_alerts = always` hides and shows the limiter bar. F11, because F8
+/// cycles the vehicle auto-center (`mnk`, and the pass recorder in
+/// diagnostics builds) and F5, F6, F7, F9 and F10 are taken too. The title
+/// keeps the key when the press did nothing (no alert shown). Only keys the
+/// settings menu left reach it: a rebind in F10 hears F11 first.
+const ALERT_KEY: u8 = 0x7A;
+
+fn alert_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == ALERT_KEY);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        TAKEN.store(larp_gpu::overlay::advisor::hotkey(), Ordering::Relaxed);
+    }
+    if held && TAKEN.load(Ordering::Relaxed) {
+        keys.retain(|k| k.virtual_key != ALERT_KEY);
+    }
+    keys
+}
+
+#[test]
+fn the_alert_key_is_the_one_the_alerts_name_and_no_other_hotkey() {
+    assert_eq!(mnk::vk_name(ALERT_KEY), larp_gpu::overlay::advisor::DISMISS_KEY);
+    // F5 to F10 are the layer's own.
+    assert!(!(0x74..=0x79).contains(&ALERT_KEY));
+    // With no alert shown the title keeps the key.
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let kept = alert_key(vec![key(ALERT_KEY), key(b'W')]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [ALERT_KEY, b'W']);
+}
+
 /// Diagnostics: F6 captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
@@ -420,12 +471,13 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 }
 
 /// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads (joined) and keyboard. While the menu takes the
-/// input the title gets a pad at rest and no keys.
-fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
+/// held on the host's pads (joined) and keyboard. `None` blocks the pad for
+/// the whole poll: while the menu takes the input (no keys either) or the
+/// layer holds the title at its menu (`held_at_menu` drops the keys).
+fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (Option<PadState>, Vec<KeyState>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
+    // Virtual keys: F10, F7, the arrows, Enter, Escape, Delete, Tab, Page Up, Page Down.
+    const KEYS: [(u8, u32); 12] = [
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -434,17 +486,19 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
         (0x27, menu::RIGHT),
         (0x0D, menu::CONFIRM),
         (0x1B, menu::BACK),
+        (0x2E, menu::RESET),
         (0x09, menu::NEXT_PAGE),
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
     ];
-    const BUTTONS: [(u32, u32); 8] = [
+    const BUTTONS: [(u32, u32); 9] = [
         (UP, menu::UP),
         (DOWN, menu::DOWN),
         (LEFT, menu::LEFT),
         (RIGHT, menu::RIGHT),
         (A, menu::CONFIRM),
         (B, menu::BACK),
+        (X, menu::RESET),
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
     ];
@@ -467,15 +521,9 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
     let holding = larp_gpu::pipeline::holding_input();
     larp_gpu::framewarp::set_menu_locked(taken || holding);
     if taken {
-        (PadState::default(), Vec::new())
+        (None, Vec::new())
     } else {
-        if !holding {
-            if larp_gpu::framewarp::active() {
-                larp_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
-            }
-            larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
-        }
-        (pad, keys)
+        ((!holding).then_some(pad), keys)
     }
 }
 
@@ -837,12 +885,35 @@ impl Hub {
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
+        let mut pads = pads;
+        let swap = crate::settings::swap_face_buttons();
+        for (pad, is_ps) in pads.iter_mut().zip(ps_slots) {
+            if let Some(pad) = pad {
+                pad.buttons = map_face_buttons(pad.buttons, swap && !is_ps);
+            }
+        }
         let mut host_pad = merged(&pads);
         if let Some(ps) = hid_ps_pad {
             host_pad = with_keys(host_pad, &ps);
         }
-        let (pad, keys) = held_at_menu(menu_input(host_pad, perf_key(keys)));
-        let events = self.state().poll(&self.devices, pad, keys);
+        let (pad, keys) = menu_input(host_pad, perf_key(keys));
+        let keys = alert_key(keys);
+        // A full push at 25% no longer clears pressed()'s threshold. Use
+        // the original reading for prompt arbitration even with keys held.
+        let pad_pressed = pad.is_some_and(|p| p.pressed());
+        let pad = pad.map(|raw| {
+            let pad = sticks::shaped(raw, crate::mouselook::pad_gameplay);
+            if larp_gpu::framewarp::active() {
+                larp_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
+            }
+            larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
+            pad
+        });
+        let (pad, keys) = match pad {
+            Some(pad) => held_at_menu((pad, keys)),
+            None => held_at_menu((PadState::default(), keys)),
+        };
+        let events = self.state().poll(&self.devices, pad, pad_pressed, keys);
         stats::polled();
         self.deliver(events);
     }
@@ -882,10 +953,40 @@ impl Hub {
     }
 }
 
+/// Tracy build only: a line on the profiler's timeline at each change of the
+/// pad the title reads (fire = right trigger, aim = left trigger, the
+/// buttons), so a hitch can be matched to the press that came before it.
+fn mark_input(pad: &PadState) {
+    static LAST: Mutex<(u32, bool, bool)> = Mutex::new((0, false, false));
+    let now = (pad.buttons, pad.right_trigger > 0.5, pad.left_trigger > 0.5);
+    let mut last = lock(&LAST);
+    if *last == now {
+        return;
+    }
+    if now.1 != last.1 {
+        larp_tracy::message!("input: fire {}", if now.1 { "down" } else { "up" });
+    }
+    if now.2 != last.2 {
+        larp_tracy::message!("input: aim {}", if now.2 { "down" } else { "up" });
+    }
+    if now.0 != last.0 {
+        larp_tracy::message!("input: buttons {:#06x} -> {:#06x}", last.0, now.0);
+    }
+    *last = now;
+}
+
 impl State {
     /// A poll's state for the two devices: `pad` the host's pads joined,
     /// `keys` the keyboard's.
-    fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, keys: Vec<KeyState>) -> Vec<Event> {
+    /// `pad_pressed`: whether the host's pads were pressed before their
+    /// sticks' response (`sticks`).
+    fn poll(
+        &mut self,
+        devices: &[Device; DEVICES],
+        pad: PadState,
+        pad_pressed: bool,
+        keys: Vec<KeyState>,
+    ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         // The keyboard's and mouse's presses on the pad: from bindings.ini
@@ -897,10 +998,28 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => fallback(&keys),
         };
-        if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
+        if !pad_pressed && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
-        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
+        // A key newly down on the map or a menu: the keyboard navigates, the
+        // map cursor no longer follows a mouse that moved before.
+        let held_before = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
+            Some(Value::Keys(was)) => was.as_slice(),
+            _ => &[],
+        };
+        let pressed: Vec<u8> = keys
+            .iter()
+            .map(|k| k.virtual_key)
+            .filter(|&vk| !held_before.iter().any(|k| k.virtual_key == vk))
+            .collect();
+        if !pressed.is_empty() {
+            menumouse::on_key_press(crate::mouselook::ui_mode(), &pressed);
+        }
+        let joined = with_keys(pad, &typed);
+        if larp_tracy::ON {
+            mark_input(&joined);
+        }
+        self.update(devices, PAD, Some(Value::Pad(joined)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -966,7 +1085,7 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(record::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;

@@ -1,4 +1,4 @@
-//! Intel XeSS frame generation (`LARP_XESS_FG=<2..4>`, the multiplier: 2x to 4x, within what the card offers) from
+//! Intel XeSS frame generation (`LARP_XESS_FG=<2..6>`, the multiplier: 2x to 4x, or experimental 6x, within what the card offers) from
 //! Intel's `libxess_fg.dll` and `libxell.dll` in `LARP_XESS_PATH`. Unlike [`crate::dlssfg`], whose own pacer shows
 //! the frames it generates, XeSS FG is a swap chain: Intel's proxy is made in place of ours ([`swap_chain`]) and
 //! generates and paces the frames itself at each present. It needs Intel's latency library (XeLL) beside it, whose
@@ -12,6 +12,12 @@
 //!
 //! Ported from MrEikka/jaxe (GPL-3.0, as larp), `crates/jaxe-gpu/src/xefg.rs`. While its swap chain presents,
 //! FSR/DLSS frame generation ([`crate::dlssfg`]) and AMD's swap chain ([`crate::fsrfg`]) stay off: one generator.
+//!
+//! Off Intel cards Intel's library generates one frame (2x) at most. For the known `libxess_fg.dll` 1.3.1.78 (XeSS
+//! SDK 3.0.1 / 3.0.2), that cap is lifted in memory before its context is made ([`crate::xeunlock`]), up to three
+//! (4x), and its present thread is made to give each generated frame a time slot of its own ([`crate::xepacing`]).
+//! Both from HJY-hajiyang/VDL-FSR (GPL-3.0), after OptiScaler / AMD-NR's XeFGUnlock and XeFGPacing. The multiplier
+//! then follows F10's frame generation count in game (2x, 3x, 4x, 6x or Off), within the most the library takes.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
@@ -138,11 +144,14 @@ struct Api {
     xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
 }
 
+/// The most multiplier XeSS is asked for: the experimental 6x (five generated frames, [`crate::xeunlock`]).
+const MOST_MULTIPLIER: u32 = 6;
+
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
 /// The multiplier asked for (`LARP_XESS_FG` or `settings.ini` `frame_generator = xess`:
-/// 2 to 4; anything else: off).
+/// 2 to 6; anything else: off).
 fn asked() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
     *ASKED.get_or_init(|| match std::env::var("LARP_XESS_FG") {
@@ -151,9 +160,19 @@ fn asked() -> u32 {
             .trim_end_matches(['x', 'X'])
             .parse()
             .ok()
-            .filter(|n| (2..=4).contains(n))
+            .filter(|n| (2..=MOST_MULTIPLIER).contains(n))
             .unwrap_or(0),
         _ => crate::dlssfg::asked_xess_multiplier(),
+    })
+}
+
+/// `LARP_XESS_FG_FORCE=1`: a test, the multiplier asked for is asked of Intel's swap chain even past the most its
+/// library says the card has (2x off Intel Arc).
+fn force_asked() -> bool {
+    static FORCE: OnceLock<bool> = OnceLock::new();
+    *FORCE.get_or_init(|| {
+        std::env::var("LARP_XESS_FG_FORCE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     })
 }
 
@@ -169,12 +188,14 @@ pub(crate) fn presents() -> bool {
 }
 
 static PRESENTS: AtomicBool = AtomicBool::new(false);
+/// The interpolated frames Intel's library was unlocked for ([`crate::xeunlock`]; 0: its own cap).
+static UNLOCKED: AtomicU32 = AtomicU32::new(0);
 
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
-/// If the user asked for a higher multiplier than Intel's SDK allows on this GPU
-/// (e.g. 3x/4x on NVIDIA/AMD, where Intel caps `libxess_fg` to 2x), stores the
-/// capped multiplier (`> 0`) so the overlay and logs can explain why.
+/// If the user asked for a higher multiplier than Intel's library takes on this GPU
+/// (3x/4x on NVIDIA/AMD with a `libxess_fg` the unlock does not know, where Intel caps it
+/// at 2x), stores the capped multiplier (`> 0`) so the overlay and logs can explain why.
 static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
@@ -185,29 +206,48 @@ pub(crate) fn status() -> Option<(String, u32)> {
 }
 
 /// If XeSS FG was clamped below the requested multiplier (Intel caps non-Intel
-/// GPUs at 2x), returns `(requested, active)`.
+/// GPUs at 2x, unless its library was unlocked), returns `(requested, active)`.
 pub(crate) fn capped() -> Option<(u32, u32)> {
     let cap = CAPPED_TO.load(Relaxed);
-    (cap > 0 && asked() > cap).then(|| (asked(), cap))
+    let wanted = match crate::dlssfg::asked_each() {
+        0 => asked(),
+        n => (n + 1).min(MOST_MULTIPLIER),
+    };
+    (cap > 0 && wanted > cap).then_some((wanted, cap))
 }
 
 fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
-    if let Ok(p) = std::env::var("LARP_XESS_PATH") {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            return Ok(std::path::PathBuf::from(trimmed));
-        }
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
+    let exe = std::env::current_exe().ok();
+    resolve_xess_dir_from(std::env::var("LARP_XESS_PATH").ok().as_deref(), exe.as_deref().and_then(std::path::Path::parent))
+}
+
+/// Both of Intel's libraries are in `dir`.
+fn has_xess_files(dir: &std::path::Path) -> bool {
+    dir.join("libxess_fg.dll").is_file() && dir.join("libxell.dll").is_file()
+}
+
+/// The XeSS folder: the one `env` (`LARP_XESS_PATH`) names, taken as given,
+/// else `xess\` or the program's own folder when the libraries are there.
+fn resolve_xess_dir_from(env: Option<&str>, exe_dir: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
+    if let Some(trimmed) = env.map(str::trim)
+        && !trimmed.is_empty()
     {
+        return Ok(std::path::PathBuf::from(trimmed));
+    }
+    if let Some(parent) = exe_dir {
         for candidate in [parent.join("xess"), parent.to_path_buf()] {
-            if candidate.join("libxess_fg.dll").is_file() && candidate.join("libxell.dll").is_file() {
+            if has_xess_files(&candidate) {
                 return Ok(candidate);
             }
         }
     }
     Err("LARP_XESS_PATH unset (and libxess_fg.dll/libxell.dll not found beside exe or in xess\\)".to_owned())
+}
+
+/// The folder resolves and both libraries are in it. A set `LARP_XESS_PATH`
+/// alone proves nothing: the launcher always sets it.
+fn files_present_from(env: Option<&str>, exe_dir: Option<&std::path::Path>) -> bool {
+    resolve_xess_dir_from(env, exe_dir).is_ok_and(|dir| has_xess_files(&dir))
 }
 
 fn load() -> Result<Api, String> {
@@ -223,6 +263,20 @@ fn load() -> Result<Api, String> {
     };
     let xell = open("libxell.dll")?;
     let fg = open("libxess_fg.dll")?;
+    // Before any context is made: up to the experimental 6x whenever XeSS is asked for, so F10 can switch 2x, 3x,
+    // 4x and 6x in game. Only the known build is patched; any other keeps Intel's cap.
+    if asked() > 0 && crate::xeunlock::enabled() {
+        const MOST: u32 = MOST_MULTIPLIER - 1;
+        match crate::xeunlock::apply(fg, MOST) {
+            Ok(build) => {
+                UNLOCKED.store(MOST, Relaxed);
+                tracing::info!(%build, most = MOST + 1, "XeSS frame generation: unlocked for more than one generated frame");
+                // The library paces only one generated frame itself: above 2x the rest would come in a clump.
+                crate::xepacing::install(fg);
+            }
+            Err(why) => tracing::warn!(%why, "XeSS frame generation: not unlocked past Intel's cap"),
+        }
+    }
     let find = |m, name: &CStr| -> Result<usize, String> {
         // SAFETY: a loaded module and a terminated name.
         unsafe { GetProcAddress(m, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("no {}", name.to_string_lossy()))
@@ -293,8 +347,18 @@ struct Running {
     flags: u32,
     enabled: bool,
     tagged: bool,
+    /// The multiplier last handed to Intel's swap chain (2 to 6; one it refused is not asked again).
+    multiplier: u32,
+    /// The most interpolated frames the library takes (its own most, or the unlocked one).
+    max_interpolated: u32,
+    /// The multiplier was just changed: the next tagged frame starts the history over.
+    retune_reset: bool,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    /// The settings menu's frame generation count when Intel's swap chain was made ([`crate::dlssfg::asked_each`]),
+    /// and whether it has changed since ([`follows_live`]).
+    live_at_start: u32,
+    follows_live: bool,
     meter: Meter,
 }
 
@@ -433,15 +497,16 @@ pub(crate) fn swap_chain(
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
-    let most = props.max_supported_interpolations.saturating_add(1);
+    let max_interpolated = props.max_supported_interpolations.max(UNLOCKED.load(Relaxed));
+    let mut interpolated = (asked() - 1).min(max_interpolated.max(1));
+    let most = max_interpolated.saturating_add(1);
     let actual = interpolated.saturating_add(1);
     if asked() > most {
         CAPPED_TO.store(actual, Relaxed);
         tracing::warn!(
             asked = asked(),
             most,
-            "XeSS frame generation: requested {}x, but Intel libxess_fg caps non-Intel GPUs at {}x (3x/4x require Intel Arc); running at {}x",
+            "XeSS frame generation: requested {}x, but this libxess_fg caps it at {}x (the unlock takes only 1.3.1.78); running at {}x",
             asked(),
             most,
             actual,
@@ -449,8 +514,36 @@ pub(crate) fn swap_chain(
     } else {
         CAPPED_TO.store(0, Relaxed);
     }
-    // SAFETY: as above.
-    unsafe { (api.set_interpolated)(fg, interpolated) };
+    // `LARP_XESS_FG_FORCE=1` (a test): past the most Intel's library says the card has, ask its swap chain for the
+    // multiplier asked anyway; where it refuses, the most it offers, as without the switch.
+    let wanted = asked() - 1;
+    let forced = force_asked() && wanted > interpolated && {
+        // SAFETY: as above.
+        let code = unsafe { (api.set_interpolated)(fg, wanted) };
+        if code == SUCCESS {
+            tracing::warn!(
+                multiplier = wanted + 1,
+                most = props.max_supported_interpolations.saturating_add(1),
+                "XeSS frame generation: past the card's most by LARP_XESS_FG_FORCE (a test; unsupported by Intel off \
+                 Arc cards: if the picture or pacing breaks, take the switch away)"
+            );
+            interpolated = wanted;
+            CAPPED_TO.store(0, Relaxed);
+            true
+        } else {
+            tracing::warn!(
+                code,
+                multiplier = wanted + 1,
+                "XeSS frame generation: Intel's library refused the multiplier LARP_XESS_FG_FORCE asked for; the most \
+                 it offers is taken"
+            );
+            false
+        }
+    };
+    if !forced {
+        // SAFETY: as above.
+        unsafe { (api.set_interpolated)(fg, interpolated) };
+    }
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
     let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
         Ok(sc) => sc,
@@ -462,11 +555,27 @@ pub(crate) fn swap_chain(
     tracing::info!(
         version = VERSION.get().map_or("?", String::as_str),
         asked = asked(),
-        most = props.max_supported_interpolations.saturating_add(1),
+        most,
         multiplier = interpolated.saturating_add(1),
+        unlocked = UNLOCKED.load(Relaxed) > 1,
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running {
+        fg,
+        xell,
+        id: 0,
+        flags,
+        enabled: false,
+        tagged: false,
+        multiplier: interpolated.saturating_add(1),
+        // `LARP_XESS_FG_FORCE` may have set more than the library says it takes.
+        max_interpolated: max_interpolated.max(interpolated),
+        retune_reset: false,
+        slept: None,
+        live_at_start: crate::dlssfg::asked_each(),
+        follows_live: false,
+        meter: Meter::new(),
+    });
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
     Some(swap_chain)
@@ -484,7 +593,8 @@ const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1
 
 /// Tags the frame about to be presented, on `list` (the one that copies it into the back buffer): its depth and
 /// motion vectors, `hudless` (the picture before the interface planes, in `hudless_state`, `size`) and constants.
-/// Without inputs (no dispatch of the layer's upscaler this frame) generation pauses.
+/// Without inputs (no dispatch of the layer's upscaler this frame), or with the menu's frame generation off
+/// ([`live_multiplier`]), generation pauses; another count in the menu changes the multiplier at once.
 ///
 /// Returns the depth and motion vector copies tagged: the caller holds them on the list until it has run. Intel's
 /// swap chain records its reads of them into `list` (valid only now), and the copies' other holders (the layer's
@@ -515,6 +625,14 @@ pub(crate) fn tag(
         set_enabled(api, r, false);
         return None;
     };
+    // The menu's count (F10) applies at once, as it does for FSR's: Off pauses generation, 2x to 6x is handed to
+    // Intel's swap chain within the most it takes.
+    let want = live_multiplier(asked(), r.live_at_start, crate::dlssfg::asked_each(), &mut r.follows_live);
+    if want == 0 {
+        set_enabled(api, r, false);
+        return None;
+    }
+    retune(api, r, want);
     let want = (if input.depth_inverted { INIT_INVERTED_DEPTH } else { 0 })
         | (if input.vectors_jittered { INIT_JITTERED_MV } else { 0 })
         | (if input.vectors_at_output { INIT_HIGH_RES_MV } else { 0 });
@@ -541,9 +659,11 @@ pub(crate) fn tag(
         projection,
         jitter: input.jitter,
         motion_scale: input.vectors_scale,
-        reset_history: u32::from(input.reset || !r.enabled),
-        frame_render_time: 0.0,
+        reset_history: u32::from(input.reset || !r.enabled || r.retune_reset),
+        // The measured render time once the pacing has seen whole frames (0: the library measures it).
+        frame_render_time: crate::xepacing::render_time_ms() as f32,
     };
+    crate::xepacing::note_fed_frame_time(f64::from(constants.frame_render_time));
     let raw = list.as_raw();
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
     // kept by the next frame's dispatch only after this present).
@@ -570,8 +690,50 @@ pub(crate) fn tag(
         return Some([input.depth, input.vectors]);
     }
     r.tagged = true;
+    r.retune_reset = false;
     set_enabled(api, r, true);
     Some([input.depth, input.vectors])
+}
+
+/// The multiplier XeSS generates at by the settings menu's count `live` (generated frames, 0: off), `started` being
+/// the multiplier Intel's swap chain was made with and `start` the menu's count then. Until the count first changes
+/// it is not followed: a run given `LARP_XESS_FG` with the menu's frame generation off still generates; from then on
+/// (`follows`), the menu's Off pauses it (0) and any other count is its multiplier.
+fn live_multiplier(started: u32, start: u32, live: u32, follows: &mut bool) -> u32 {
+    *follows |= live != start;
+    if !*follows {
+        started
+    } else if live == 0 {
+        0
+    } else {
+        (live + 1).min(MOST_MULTIPLIER)
+    }
+}
+
+/// Hands the multiplier `want` (2 to 6) to Intel's swap chain when it is not the one it runs at, within the most it
+/// takes; generation pauses for the change and the next tagged frame starts the history over.
+fn retune(api: &Api, r: &mut Running, want: u32) {
+    let interpolated = want.saturating_sub(1).clamp(1, r.max_interpolated.max(1));
+    let multiplier = interpolated + 1;
+    CAPPED_TO.store(if want > multiplier { multiplier } else { 0 }, Relaxed);
+    if multiplier == r.multiplier {
+        return;
+    }
+    set_enabled(api, r, false);
+    // SAFETY: a live context. Intel's library may switch its model here (a shader compile): only on a change.
+    let code = unsafe { (api.set_interpolated)(r.fg, interpolated) };
+    if code == SUCCESS {
+        tracing::info!(asked = want, multiplier, from = r.multiplier, "XeSS frame generation: multiplier changed in game");
+        r.multiplier = multiplier;
+        r.retune_reset = true;
+    } else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(code, asked = want, kept = r.multiplier, "XeSS frame generation: the multiplier could not be changed; the running one is kept (said once)");
+        }
+        // Not asked again each frame: what it runs at stands until the menu changes.
+        r.multiplier = multiplier;
+    }
 }
 
 /// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
@@ -620,11 +782,17 @@ pub(crate) fn after_present() {
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
+    let answered = unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
-    }
+        (api.last_status)(r.fg, &mut status)
+    };
     r.id = r.id.wrapping_add(1);
+    if answered != SUCCESS {
+        // No answer: the zeroed status would read as nothing shown and a
+        // successful generation. Neither is known, so neither is counted.
+        sleep(api, r);
+        return;
+    }
     r.meter.presented(status.frames_presented);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
@@ -643,5 +811,80 @@ pub(crate) fn after_present() {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    }
+}
+/// Intel's frame generation and latency libraries are found
+/// (both DLLs in the folder `LARP_XESS_PATH` names, or in `xess\` or beside
+/// the program); checked without loading them.
+pub(crate) fn files_present() -> bool {
+    let exe = std::env::current_exe().ok();
+    files_present_from(std::env::var("LARP_XESS_PATH").ok().as_deref(), exe.as_deref().and_then(std::path::Path::parent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{files_present_from, live_multiplier};
+
+    #[test]
+    fn menu_switches_off_and_between_multipliers() {
+        // Started at 2x (one generated frame in the menu).
+        let mut follows = false;
+        assert_eq!(live_multiplier(2, 1, 1, &mut follows), 2);
+        assert_eq!(live_multiplier(2, 1, 0, &mut follows), 0);
+        assert_eq!(live_multiplier(2, 1, 3, &mut follows), 4);
+        assert_eq!(live_multiplier(2, 1, 2, &mut follows), 3);
+        // The experimental 6x (five generated frames), and nothing past it.
+        assert_eq!(live_multiplier(2, 1, 5, &mut follows), 6);
+        assert_eq!(live_multiplier(2, 1, 9, &mut follows), 6);
+        // Back to the count it started with: still followed.
+        assert_eq!(live_multiplier(2, 1, 0, &mut follows), 0);
+        assert_eq!(live_multiplier(2, 1, 1, &mut follows), 2);
+    }
+
+    #[test]
+    fn variable_only_run_generates_until_the_menu_changes() {
+        // `LARP_XESS_FG=4` with the menu's frame generation off at startup.
+        let mut follows = false;
+        assert_eq!(live_multiplier(4, 0, 0, &mut follows), 4);
+        assert_eq!(live_multiplier(4, 0, 1, &mut follows), 2);
+        assert_eq!(live_multiplier(4, 0, 0, &mut follows), 0);
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-xefg-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn set_path_without_files_is_not_present() {
+        let dir = scratch("empty");
+        assert!(!files_present_from(Some(dir.to_str().unwrap()), None));
+        // One of the two is still not enough.
+        std::fs::write(dir.join("libxess_fg.dll"), b"").unwrap();
+        assert!(!files_present_from(Some(dir.to_str().unwrap()), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn both_files_are_present() {
+        let dir = scratch("both");
+        std::fs::write(dir.join("libxess_fg.dll"), b"").unwrap();
+        std::fs::write(dir.join("libxell.dll"), b"").unwrap();
+        assert!(files_present_from(Some(dir.to_str().unwrap()), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_xess_folder_beside_program() {
+        let exe_dir = scratch("default");
+        assert!(!files_present_from(None, Some(&exe_dir)));
+        let xess = exe_dir.join("xess");
+        std::fs::create_dir_all(&xess).unwrap();
+        std::fs::write(xess.join("libxess_fg.dll"), b"").unwrap();
+        std::fs::write(xess.join("libxell.dll"), b"").unwrap();
+        assert!(files_present_from(None, Some(&exe_dir)));
+        let _ = std::fs::remove_dir_all(&exe_dir);
     }
 }

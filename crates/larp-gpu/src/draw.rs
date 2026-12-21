@@ -1945,6 +1945,56 @@ pub(crate) fn drawn() -> u64 {
     DRAW_COUNTERS.iter().map(|s| s.drawn.load(Ordering::Relaxed)).sum()
 }
 
+/// The present thread classifies each frame once for capture and HDR.
+/// Only the timestamp crosses to the settings thread. Zero means no world,
+/// so a run starting at the epoch is stored as 1.
+struct WorldDraws {
+    last: AtomicU64,
+    since_ms: AtomicU64,
+    epoch: std::sync::OnceLock<std::time::Instant>,
+}
+
+impl WorldDraws {
+    const fn new() -> Self {
+        Self {
+            last: AtomicU64::new(0),
+            since_ms: AtomicU64::new(0),
+            epoch: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn presented(&self, drawn: u64) -> bool {
+        let frame_draws = drawn.saturating_sub(self.last.swap(drawn, Ordering::Relaxed));
+        let world = frame_draws >= 500;
+        if world != (self.since_ms.load(Ordering::Relaxed) != 0) {
+            let stamp = if world {
+                self.epoch.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+            } else {
+                0
+            };
+            self.since_ms.store(stamp, Ordering::Release);
+        }
+        world
+    }
+
+    fn elapsed(&self) -> Option<std::time::Duration> {
+        let start = self.since_ms.load(Ordering::Acquire).checked_sub(1)?;
+        Some(self.epoch.get()?.elapsed().saturating_sub(std::time::Duration::from_millis(start)))
+    }
+}
+
+static WORLD: WorldDraws = WorldDraws::new();
+
+/// Whether the latest present followed at least 500 host draws.
+pub(crate) fn presented(drawn: u64) -> bool {
+    WORLD.presented(drawn)
+}
+
+/// How long the title has drawn its world continuously, excluding menus and loading.
+pub fn world_drawn_for() -> Option<std::time::Duration> {
+    WORLD.elapsed()
+}
+
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
@@ -4504,6 +4554,13 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        // Many named slots (a burst of views the title wrote): made ahead on
+        // helper threads and this one, so the loop below finds them made
+        // instead of making each in turn under the pass's lock
+        // (`crate::heappass`).
+        if alive && slots.len() >= crate::heappass::MIN_SLOTS {
+            crate::heappass::premake(heap, host, &slots);
+        }
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -4857,6 +4914,16 @@ impl State {
             })
         });
         list.bump_indirect_epoch();
+        // D3D12 takes at most 65,535 groups a dimension; more is an invalid
+        // call that can remove the device. X goes in parts where the shader
+        // reads a group base; else, and for Y and Z, it is cut to the limit.
+        let ([x, y, z], clamped) = clamp_direct_dispatch([x, y, z], p.group_base.is_some());
+        if clamped {
+            once!(
+                groups = format_args!("{:?}", asked),
+                "dispatch: over 65,535 groups in a dimension, cut to the limit"
+            );
+        }
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -7839,6 +7906,32 @@ impl State {
                         LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (LARP_GUARD_RT_DISPATCH=1)"));
                         (Some(b), o, kind, stride)
                     })
+            } else if kind == MESH && max != 0 && crate::indirect::mesh_guard_enabled() {
+                // `LARP_GUARD_MESH_INDIRECT=1`: the mesh records clamped first
+                // (`crate::indirect::bound_mesh`). Where the clamp cannot run
+                // (layout, no budget), the records run as the title made them,
+                // as without the switch.
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                ran_compute = true;
+                match crate::indirect::bound_mesh(list, (&args.buffer, offset), stride, max, count_arg) {
+                    Some((b, o)) => {
+                        static LOGGED: std::sync::Once = std::sync::Once::new();
+                        LOGGED.call_once(|| tracing::info!("indirect mesh guard recorded (LARP_GUARD_MESH_INDIRECT=1)"));
+                        Some((Some(b), o, kind, stride))
+                    }
+                    None => {
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            tracing::warn!(
+                                stride,
+                                max,
+                                "indirect mesh guard: a record set could not be clamped; it runs as the title made it \
+                                 (said once)"
+                            )
+                        });
+                        Some((None, offset, kind, stride))
+                    }
+                }
             } else {
                 Some((None, offset, kind, stride))
             };
@@ -8681,9 +8774,49 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+
+/// A direct dispatch's groups within D3D12's 65,535 a dimension, and
+/// whether any were cut: X stays whole where it goes in parts (the pipeline
+/// reads a group base, [`State::dispatch`]). From upstream vodka.
+fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {
+    let limit = crate::indirect::PART;
+    let [x, y, z] = groups;
+    let out = [if has_group_base { x } else { x.min(limit) }, y.min(limit), z.min(limit)];
+    (out, out != groups)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_dispatches_stay_within_the_group_limit() {
+        let max = crate::indirect::PART;
+        assert_eq!(clamp_direct_dispatch([8, 4, 1], false), ([8, 4, 1], false));
+        assert_eq!(clamp_direct_dispatch([max + 1, 1, 1], false), ([max, 1, 1], true));
+        // X goes in parts when the shader reads a group base: kept whole.
+        assert_eq!(clamp_direct_dispatch([max + 1, 1, 1], true), ([max + 1, 1, 1], false));
+        assert_eq!(clamp_direct_dispatch([1, max + 7, u32::MAX], true), ([1, max, max], true));
+    }
+
+    #[test]
+    fn world_draws_track_continuous_frames_and_reset_on_a_light_frame() {
+        let world = WorldDraws::new();
+        assert_eq!(world.elapsed(), None);
+        assert!(!world.presented(499));
+        assert!(world.presented(999));
+        let start = world.since_ms.load(Ordering::Relaxed);
+        assert_ne!(start, 0);
+        assert!(world.elapsed().is_some());
+        assert!(world.presented(1600));
+        assert_eq!(world.since_ms.load(Ordering::Relaxed), start);
+        assert!(!world.presented(2099));
+        assert_eq!(world.elapsed(), None);
+        assert!(world.presented(2599));
+        assert!(world.elapsed().is_some());
+        assert!(!world.presented(0));
+        assert_eq!(world.elapsed(), None);
+    }
 
     #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {

@@ -5,8 +5,10 @@
 //! own calls passed on with what names the console replaced by the host's:
 //! the backend description, the command list and the resources.
 //!
-//! The runtime picks the newest upscaler the card has (FSR 4 on the AMD
-//! cards that have it, else FSR 3.1); [`version`] says which.
+//! The upscaler version is pinned by [`ask_version`] (`fsr_version`), by
+//! default FSR 4 on an RX 9000 card (RDNA 4) and FSR 3.1 on an older AMD
+//! card; on another vendor's card the runtime picks the newest it offers.
+//! [`version`] says which runs.
 //!
 //! AMD's documents ask that every input be readable by a compute shader
 //! when the dispatch is recorded, and the output writable
@@ -24,7 +26,7 @@
 //! it is handed.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
@@ -88,15 +90,18 @@ const _: () = {
     assert!(std::mem::size_of::<DispatchUpscale>() == 0x1B0);
 };
 
+const EXPOSURE: usize = 3;
 const OUTPUT: usize = 6;
 /// The inputs the dispatch cannot do without: colour, depth, motion
 /// vectors.
 const REQUIRED: [usize; 3] = [0, 1, 2];
 
 /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
+const HDR: u32 = 1 << 0;
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+const AUTO_EXPOSURE: u32 = 1 << 5;
 
 /// The runtime's answer, at the first ask.
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
@@ -138,6 +143,10 @@ pub fn version() -> Option<String> {
 struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+    /// A dispatch of the title's failed or recorded nothing since the last
+    /// that ran: the next one resets the history, as the frames between are
+    /// not in it (from upstream vodka).
+    gap: AtomicBool,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -211,6 +220,101 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
+/// The FSR version asked for (`fsr_version` in `settings.ini`, or
+/// `LARP_FSR_VERSION`, through `larp_hle::settings`): 4, 3 (FSR 3.1), or 0
+/// for the default ([`default_major`]). Taken at the next context the title
+/// makes (its frame reset).
+static ASKED_VERSION: AtomicU32 = AtomicU32::new(0);
+
+/// Asks for FSR 4 (`Some(4)`), FSR 3.1 (`Some(3)`) or the default (`None`),
+/// from any thread at any time.
+pub fn ask_version(major: Option<u32>) {
+    ASKED_VERSION.store(
+        match major {
+            Some(4) => 4,
+            Some(3) => 3,
+            _ => 0,
+        },
+        Relaxed,
+    );
+}
+
+/// The default FSR version on this host: FSR 4 on an RX 9000 card (RDNA
+/// 4), FSR 3.1 on an older AMD card (the runtime offers FSR 4 there too,
+/// but it is made for RDNA 4); `None` (the newest the runtime offers) on
+/// another vendor's card.
+fn default_major() -> Option<u32> {
+    if larp_shader::emit::host_is_rdna4() {
+        Some(4)
+    } else if larp_shader::emit::host_is_amd() {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// The version asked for, or this host's default ([`default_major`]).
+fn wanted_major() -> Option<u32> {
+    match ASKED_VERSION.load(Relaxed) {
+        0 => default_major(),
+        n => Some(n),
+    }
+}
+
+/// Of the upscaler versions the runtime offers (`name` like `3.1.6`), the
+/// newest of the major version `major` (4: `4.x`, 3: `3.1.x`).
+fn pick_version(offered: &[(u64, String)], major: u32) -> Option<(u64, String)> {
+    let prefix = if major >= 4 { "4." } else { "3.1" };
+    offered
+        .iter()
+        .filter(|(_, name)| name.trim().starts_with(prefix))
+        .max_by(|(_, a), (_, b)| version_key(a).cmp(&version_key(b)))
+        .cloned()
+}
+
+/// A version's name as numbers, to order them (`3.1.6` before `3.1.10`).
+fn version_key(name: &str) -> Vec<u32> {
+    name.trim().split('.').map(|part| part.trim().parse().unwrap_or(0)).collect()
+}
+
+/// The provider to pin for the context about to be made: the version asked
+/// for or this host's default, where the runtime offers it; `None` (the
+/// newest it offers) otherwise.
+fn pinned_version() -> Option<(u64, String)> {
+    let major = wanted_major()?;
+    let offered = ffx::versions(ffx::CREATE_UPSCALE);
+    let found = pick_version(&offered, major);
+    let asked = ASKED_VERSION.load(Relaxed) != 0;
+    match &found {
+        Some((_, name)) => tracing::info!(
+            version = %name,
+            by = if asked { "fsr_version" } else { "the card's default" },
+            "FSR: upscaler version picked"
+        ),
+        None => tracing::warn!(
+            major,
+            offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+            "FSR: the runtime offers no such upscaler version; the newest is taken"
+        ),
+    }
+    found
+}
+
+/// The FSR version option's line for the menu: what is asked for and what
+/// runs.
+pub fn version_status() -> String {
+    let wanted = match wanted_major() {
+        Some(4) => "FSR 4",
+        Some(_) => "FSR 3.1",
+        None => "the newest",
+    };
+    let by = if ASKED_VERSION.load(Relaxed) == 0 { " (the card's default)" } else { "" };
+    match RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        Some(running) => format!("Asked: {wanted}{by}; running: FSR {running}."),
+        None => format!("Asked: {wanted}{by}; taken when FSR next upscales."),
+    }
+}
+
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -232,34 +336,17 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
+    let pinned = pinned_version();
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    let requested = std::env::var("LARP_FSR_VERSION").ok();
-    let mut override_desc = requested
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
-        .and_then(|value| {
-            let versions = ffx::versions(ffx::CREATE_UPSCALE);
-            let prefix = format!("{value}.");
-            let selected = versions.into_iter().find(|(_, name)| name == value || name.starts_with(&prefix));
-            if let Some((id, name)) = selected {
-                tracing::info!(requested = value, selected = %name, "FSR: selected upscaler version");
-                Some(ffx::OverrideVersion {
-                    header: Header::new(ffx::OVERRIDE_VERSION),
-                    version_id: id,
-                })
-            } else {
-                tracing::warn!(requested = value, "FSR: requested upscaler unavailable, using runtime default");
-                None
-            }
-        });
-    if version.is_some() {
-        if let Some(override_desc) = override_desc.as_mut() {
-            version_desc.header.next = &mut override_desc.header;
-        }
-        backend.header.next = &mut version_desc.header;
-    } else if let Some(override_desc) = override_desc.as_mut() {
+    let mut override_desc = ffx::OverrideVersion {
+        header: Header::new(ffx::OVERRIDE_VERSION),
+        version_id: pinned.as_ref().map_or(0, |(id, _)| *id),
+    };
+    if pinned.is_some() {
+        override_desc.header.next = if version.is_some() { &mut version_desc.header } else { std::ptr::null_mut() };
         backend.header.next = &mut override_desc.header;
+    } else if version.is_some() {
+        backend.header.next = &mut version_desc.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
@@ -295,7 +382,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
+    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context), gap: AtomicBool::new(false) })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -325,7 +412,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
 /// barriers give them (`ffxGetDX12StateFromResourceState`).
-fn legacy_state(state: u32) -> u32 {
+pub(crate) fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
         (ffx::STATE_COMPUTE_READ, 0x40),
@@ -338,6 +425,18 @@ fn legacy_state(state: u32) -> u32 {
         (1 << 0, 0),      // common
     ];
     MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+}
+
+/// FSR's own RCAS strength for a dispatch, and our scratch target when NIS
+/// sharpens FSR's picture instead ([`crate::sharpen`]): FSR's RCAS is then
+/// off, so the picture is never sharpened twice. FSR keeps its RCAS for RCAS
+/// and CAS, and when NIS cannot prepare its target; a pass that is off is
+/// never redirected.
+fn fsr_sharpening<T>(mode: crate::sharpen::Mode, strength: f32, prepare: impl FnOnce() -> Option<T>) -> (f32, Option<T>) {
+    if mode == crate::sharpen::Mode::Nis && strength > 0.0 && let Some(target) = prepare() {
+        return (0.0, Some(target));
+    }
+    (strength, None)
 }
 
 fn once_failed(what: &str, result: u32) {
@@ -371,27 +470,32 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let named = title.resources.map(|r| r.resource as This);
-        // Each resource stated as the title states it, where that holds
-        // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-        }
+        // Resolve host resources (including any aliased-texture copies) BEFORE
+        // recording resource state transitions so aliased inputs (such as motion
+        // vectors or reactive masks) are synchronized before entering COMPUTE_READ.
         let host: Vec<_> = (0..7)
             .map(|i| match i {
                 OUTPUT => crate::dlss::output_resource(list, named[i]),
                 _ => crate::dlss::input_resource(list, named[i]),
             })
             .collect();
+        // Each resource stated as the title states it, where that holds
+        // the runtime's use; else moved for the dispatch (module comment).
+        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+        let moved: Vec<(usize, u32, u32)> = (0..7)
+            .filter(|&i| !named[i].is_null() && host[i].is_some() && crate::resource::host_side(named[i]).is_some())
+            .filter(|&i| title.resources[i].state & needs(i) == 0)
+            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
+            .collect();
+        for &(i, from, to) in &moved {
+            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+        }
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
+        let reset = title.reset != 0 || runtime.gap.load(Relaxed);
         if missing.is_empty() {
             let mut d = title;
+            d.reset = u8::from(reset);
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
@@ -401,15 +505,64 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
-            let sharpness = crate::sharpen::strength();
+            let output = host[OUTPUT].map_or(std::ptr::null_mut(), |r| r.as_raw());
+            let hdr = ctx_flags & HDR != 0;
+            let mode = crate::sharpen::mode();
+            let strength = crate::sharpen::strength();
+            let (sharpness, nis) =
+                fsr_sharpening(mode, strength, || crate::sharpen::prepare_target(output, hdr, strength, mode));
+            if let Some((src, _, _)) = &nis {
+                // FSR writes into our scratch target, NIS from it into the
+                // output. Kept alive with the list even if FSR fails.
+                list.keep(src);
+                d.resources[OUTPUT] = ffx::resource(src, ffx::STATE_UNORDERED_ACCESS);
+            }
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            drop(context);
+            runtime.gap.store(result != Some(ffx::OK), Relaxed);
+            // The output is written while it is still in the dispatch's
+            // state (before the moves below are undone).
+            if result == Some(ffx::OK)
+                && let Some((src, strength, mode)) = &nis
+            {
+                crate::sharpen::record_from(list, state, src, output, hdr, *strength, *mode);
+            }
+            if result == Some(ffx::OK) {
+                let raw = |i: usize| host[i].map_or(std::ptr::null_mut(), |r| r.as_raw());
+                let stands = |i: usize| crate::nr::Named {
+                    resource: named[i],
+                    state: legacy_state(if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state }),
+                };
+                // The list's state is set again below, whether it ran or not.
+                crate::nr::after_upscaler(
+                    list,
+                    stands(OUTPUT),
+                    stands(EXPOSURE),
+                    crate::nr::Inputs {
+                        output: raw(OUTPUT),
+                        depth: raw(1),
+                        vectors: raw(2),
+                        exposure: raw(EXPOSURE),
+                        render: title.render,
+                        upscale: title.upscale,
+                        vectors_scale: title.vectors_scale,
+                        pre_exposure: title.pre_exposure,
+                        reset,
+                        hdr: ctx_flags & HDR != 0,
+                        auto_exposure: ctx_flags & AUTO_EXPOSURE != 0,
+                        depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+                        vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                    },
+                );
+            }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
+            runtime.gap.store(true, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::warn!(
@@ -445,7 +598,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,
                 jitter: title.jitter,
-                reset: title.reset != 0,
+                reset,
                 planes: title.planes,
                 fov: title.fov,
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
@@ -456,6 +609,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     });
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
+        runtime.gap.store(true, Relaxed);
     }
     code
 }
@@ -474,4 +628,42 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fsr_sharpening_redirects_only_ready_nis_and_never_double_sharpens() {
+        use crate::sharpen::Mode;
+        for mode in [Mode::Rcas, Mode::Cas] {
+            assert_eq!(fsr_sharpening(mode, 0.5, || panic!()), (0.5, None::<()>));
+        }
+        assert_eq!(fsr_sharpening(Mode::Nis, 0.0, || panic!()), (0.0, None::<()>));
+        assert_eq!(fsr_sharpening(Mode::Nis, 0.5, || None::<()>), (0.5, None));
+        assert_eq!(fsr_sharpening(Mode::Nis, 0.5, || Some(())), (0.0, Some(())));
+    }
+
+    fn offered() -> Vec<(u64, String)> {
+        vec![(1, "4.1.2".to_owned()), (2, "3.1.6".to_owned()), (3, "2.3.4".to_owned()), (4, "3.1.10".to_owned())]
+    }
+
+    #[test]
+    fn picks_the_newest_of_the_major_version_asked_for() {
+        assert_eq!(pick_version(&offered(), 4).map(|v| v.1).as_deref(), Some("4.1.2"));
+        assert_eq!(pick_version(&offered(), 3).map(|v| v.1).as_deref(), Some("3.1.10"));
+        assert_eq!(pick_version(&offered()[1..3], 4), None, "no FSR 4 offered");
+        assert_eq!(pick_version(&[(3, "2.3.4".to_owned())], 3), None, "FSR 2 is not 3.1");
+    }
+
+    #[test]
+    fn asked_version_wins_over_the_default() {
+        ask_version(Some(4));
+        assert_eq!(wanted_major(), Some(4));
+        ask_version(Some(3));
+        assert_eq!(wanted_major(), Some(3));
+        ask_version(None);
+        assert_eq!(ASKED_VERSION.load(Relaxed), 0);
+    }
 }

@@ -23,10 +23,11 @@ const ORIGIN: u32 = 0;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
-const SIXTIETH: Duration = Duration::from_micros(16_667);
+const SIXTIETH_US: u64 = 16_667;
+const SIXTIETH: Duration = Duration::from_micros(SIXTIETH_US);
 /// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), absorbing
-/// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60 FPS cap
-/// frame pacing.
+/// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60/120 FPS
+/// cap frame pacing.
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
@@ -80,7 +81,7 @@ pub(crate) fn even_pacing() -> bool {
             Ok("0" | "off" | "OFF" | "false" | "FALSE")
         );
         if on {
-            tracing::info!("even frame pacing enabled (LARP_EVEN_PACING=0 disables); FSR 2x uses GPU fence timing");
+            tracing::info!("even frame pacing enabled (LARP_EVEN_PACING=0 disables)");
         }
         on
     })
@@ -100,6 +101,24 @@ fn paced_start(previous: Option<Instant>, interval: Duration, now: Instant) -> I
 /// `SetFrameIntervalX` during that commit window eliminates the 1-change lag.
 static LIVE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
 static LIVE_OVERRIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// The clock's interval before the live change: the stale value the title
+/// may still ask for in the window (`0`: no clock ran yet).
+static LIVE_STALE_US: AtomicU64 = AtomicU64::new(0);
+
+// An explicit cap survives the short F10 commit window. The title may
+// request 16,667 us at startup even after accepting a saved 45 fps.
+static MIN_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
+
+fn fps_interval_us(fps: u32) -> u64 {
+    (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps)
+}
+
+/// Set the upper bound on the base frame rate. None returns control to the title.
+pub fn set_fps_cap(fps: Option<u32>) {
+    let us = fps.filter(|&f| f > 0).map_or(0, fps_interval_us);
+    MIN_INTERVAL_US.store(us, Ordering::Release);
+    tracing::info!(?fps, min_interval_us = us, "frame interval: configured base fps cap");
+}
 
 /// Applies a live `frame_rate` cap from the layer's F10 settings menu immediately
 /// and shields the clock against the title's stale `SetFrameIntervalX` calls
@@ -108,11 +127,14 @@ pub fn apply_live_fps(fps: Option<u32>) {
     let Some(fps) = fps.filter(|&f| f > 0) else {
         LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
         LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
+        LIVE_STALE_US.store(0, Ordering::Relaxed);
         return;
     };
-    let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
+    let us = fps_interval_us(fps);
     let until = FRAME.load(Ordering::Relaxed).saturating_add(4);
+    let stale = clock().as_ref().map_or(0, |c| c.interval.as_micros() as u64);
     LIVE_OVERRIDE_US.store(us, Ordering::Relaxed);
+    LIVE_STALE_US.store(stale, Ordering::Relaxed);
     LIVE_OVERRIDE_UNTIL.store(until, Ordering::Release);
     let interval = Duration::from_micros(us);
     tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
@@ -133,18 +155,54 @@ fn set_clock_interval(interval: Duration) {
     });
 }
 
+/// A live F10 cap and the commit window that protects it.
+#[derive(Clone, Copy, Default)]
+struct Live {
+    /// The live cap's interval (`0`: none).
+    us: u64,
+    /// The last frame of the window.
+    until: u64,
+    /// The interval before the change (`0`: no clock ran yet).
+    stale_us: u64,
+}
+
 fn effective_interval_us(asked_us: u32) -> Duration {
-    let override_us = LIVE_OVERRIDE_US.load(Ordering::Relaxed);
-    if override_us != 0 && FRAME.load(Ordering::Relaxed) <= LIVE_OVERRIDE_UNTIL.load(Ordering::Acquire) {
-        return Duration::from_micros(override_us);
+    let until = LIVE_OVERRIDE_UNTIL.load(Ordering::Acquire);
+    let live = Live {
+        us: LIVE_OVERRIDE_US.load(Ordering::Relaxed),
+        until,
+        stale_us: LIVE_STALE_US.load(Ordering::Relaxed),
+    };
+    resolve_interval(asked_us, MIN_INTERVAL_US.load(Ordering::Acquire), live, FRAME.load(Ordering::Relaxed))
+}
+
+fn resolve_interval(asked_us: u32, min_us: u64, live: Live, frame: u64) -> Duration {
+    // Do not clear an expired value here. That could race a newer F10 commit.
+    if live.us != 0 && frame <= live.until {
+        // Absorb every request in the window (#219). Under a cap above 60
+        // (120) alone, a slower request that is neither the previous value
+        // nor the title's 60 Hz commit (a 30 FPS cutscene right after
+        // choosing 120) is the title's own; caps up to 60 keep the rule.
+        let asked = u64::from(asked_us);
+        let own = live.us < SIXTIETH_US
+            && asked > live.us
+            && asked != SIXTIETH_US
+            && live.stale_us != 0
+            && live.stale_us != asked;
+        if !own {
+            return Duration::from_micros(live.us);
+        }
     }
-    if override_us != 0 {
-        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
-    }
-    match asked_us {
+    let requested = match asked_us {
         0 => SIXTIETH,
+        // The title asks for 60 Hz at boot and on later display commits
+        // whatever its own cap. A cap above 60 (120) holds against them;
+        // taking the slower of the two would fall back to 60.
+        16_667 if min_us != 0 && min_us < SIXTIETH_US => Duration::from_micros(min_us),
         us => Duration::from_micros(u64::from(us)),
-    }
+    };
+    // Keep slower requests (for example 30 fps during a cutscene).
+    requested.max(Duration::from_micros(min_us))
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -169,7 +227,7 @@ pub(crate) extern "system" fn set_interval(
 
 /// The clock's interval now (a sixtieth before the title set one).
 fn clock_interval() -> Duration {
-    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
+    clock().as_ref().map_or_else(|| effective_interval_us(0), |c| c.interval)
 }
 
 /// Device method: events are scheduled at every tick.
@@ -203,7 +261,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: effective_interval_us(0),
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
@@ -364,21 +422,80 @@ mod tests {
     }
 
     #[test]
-    fn live_fps_override_absorbs_stale_title_set_interval_during_commit() {
-        let saved_frame = FRAME.load(Ordering::Relaxed);
-        FRAME.store(100, Ordering::Relaxed);
+    fn saved_and_live_fps_caps_handle_title_interval_requests() {
+        for (fps, us) in [
+            (20, 50_000), (25, 40_000), (30, 33_333), (35, 28_571), (40, 25_000),
+            (45, 22_222), (50, 20_000), (55, 18_182), (60, 16_667),
+        ] {
+            let min = fps_interval_us(fps);
+            assert_eq!(min, us);
+            for asked in [0, 16_667] {
+                assert_eq!(resolve_interval(asked, min, Live::default(), 100), Duration::from_micros(us));
+            }
+        }
+        let us = Duration::from_micros;
+        let live = |us, until| Live { us, until, stale_us: 0 };
+        assert_eq!(resolve_interval(33_333, 22_222, Live::default(), 100), us(33_333));
+        assert_eq!(resolve_interval(33_333, 16_667, live(16_667, 104), 104), us(16_667));
+        assert_eq!(resolve_interval(33_333, 16_667, live(16_667, 104), 105), us(33_333));
+        assert_eq!(resolve_interval(16_667, 33_333, live(33_333, 104), 100), us(33_333));
+        assert_eq!(resolve_interval(16_667, 22_222, live(22_222, 104), 105), us(22_222));
+        assert_eq!(resolve_interval(0, 0, live(33_333, 104), 105), SIXTIETH);
+    }
 
-        // Live 30 -> 60 change: stale 33.333ms from the title during commit is overridden to 16.667ms.
-        apply_live_fps(Some(60));
-        assert_eq!(effective_interval_us(33_333), Duration::from_micros(16_667));
-        // Live 60 -> 30 change: stale 16.667ms is overridden to 33.333ms.
-        apply_live_fps(Some(30));
-        assert_eq!(effective_interval_us(16_667), Duration::from_micros(33_333));
-        // Once the commit window passes, the title's own SetFrameIntervalX takes effect normally.
-        FRAME.store(105, Ordering::Relaxed);
-        assert_eq!(effective_interval_us(25_000), Duration::from_micros(25_000));
+    #[test]
+    fn configured_120_keeps_its_interval_over_the_titles_60_hz_requests() {
+        let tick = Duration::from_micros(8_333);
+        assert_eq!(fps_interval_us(120), 8_333);
+        assert_eq!(fps_interval_us(60), SIXTIETH_US);
+        let min = fps_interval_us(120);
+        let none = Live::default();
+        assert_eq!(resolve_interval(16_667, min, none, 0), tick);
+        assert_eq!(resolve_interval(8_333, min, none, 0), tick);
+        // Faster requests stay under the cap.
+        assert_eq!(resolve_interval(4_167, min, none, 0), tick);
+        // Other title requests (a 30 FPS cutscene, no interval) stay as asked.
+        assert_eq!(resolve_interval(33_333, min, none, 0), Duration::from_micros(33_333));
+        assert_eq!(resolve_interval(0, min, none, 0), SIXTIETH);
+        // Within and after the commit window a 60 Hz request keeps 120.
+        let live = Live { us: min, until: 104, stale_us: 16_667 };
+        assert_eq!(resolve_interval(16_667, min, live, 104), tick);
+        assert_eq!(resolve_interval(16_667, min, live, 200), tick);
+        // Returning to 60 or to the title's own value stops the override.
+        assert_eq!(resolve_interval(16_667, fps_interval_us(60), none, 300), SIXTIETH);
+        assert_eq!(resolve_interval(16_667, 0, none, 400), SIXTIETH);
+    }
 
-        apply_live_fps(None);
-        FRAME.store(saved_frame, Ordering::Relaxed);
+    #[test]
+    fn a_cutscene_request_inside_the_commit_window_still_takes_effect() {
+        let tick = Duration::from_micros(8_333);
+        let cutscene = Duration::from_micros(33_333);
+        let min = fps_interval_us(120);
+        // 60 -> 120 at frame 100: the window runs to 104.
+        let live = Live { us: min, until: 104, stale_us: 16_667 };
+        // The stale 60 Hz value and faster requests are absorbed.
+        assert_eq!(resolve_interval(16_667, min, live, 101), tick);
+        assert_eq!(resolve_interval(4_167, min, live, 101), tick);
+        // A one-shot 30 FPS cutscene inside N+4 is the title's own.
+        assert_eq!(resolve_interval(33_333, min, live, 102), cutscene);
+        assert_eq!(resolve_interval(33_333, min, live, 110), cutscene);
+        // Its end returns to the configured 120.
+        assert_eq!(resolve_interval(16_667, min, live, 120), tick);
+
+        // Caps up to 60 keep the prior window: 60 -> 40 absorbs the request.
+        let min = fps_interval_us(40);
+        let live = Live { us: min, until: 104, stale_us: 16_667 };
+        assert_eq!(resolve_interval(33_333, min, live, 102), Duration::from_millis(25));
+        assert_eq!(resolve_interval(50_000, min, live, 103), Duration::from_millis(25));
+        assert_eq!(resolve_interval(33_333, min, live, 105), cutscene);
+
+        // From 30, a 30 FPS request in the window is the stale value.
+        let min = fps_interval_us(120);
+        let live = Live { us: min, until: 104, stale_us: 33_333 };
+        assert_eq!(resolve_interval(33_333, min, live, 102), tick);
+        assert_eq!(resolve_interval(33_333, min, live, 105), cutscene);
+        // Before any clock ran there is no stale value to tell apart.
+        let live = Live { us: min, until: 104, stale_us: 0 };
+        assert_eq!(resolve_interval(33_333, min, live, 102), tick);
     }
 }

@@ -453,20 +453,26 @@ fn min_stride(kind: u32) -> Option<u32> {
     }
 }
 
+/// Native execution and optional GPU guards share the same record layout.
+/// Only the guard's scratch allocation needs the additional 32-bit limit.
+pub(crate) fn record_bytes(kind: u32, stride: u32, records: u32) -> Option<u64> {
+    let min = min_stride(kind)?;
+    (stride >= min && stride.is_multiple_of(4)).then_some(u64::from(stride) * u64::from(records))
+}
+
 /// Validates record alignment and returns the scratch byte size `stride * records`.
 fn validate_layout(
     (kind, stride, records): (u32, u32, u32),
     src_offset: u64,
     count_offset: Option<u64>,
 ) -> Option<u64> {
-    let min = min_stride(kind)?;
-    if stride < min || !stride.is_multiple_of(4) || !src_offset.is_multiple_of(4) {
+    let bytes = record_bytes(kind, stride, records)?;
+    if !src_offset.is_multiple_of(4) {
         return None;
     }
     if count_offset.is_some_and(|off| !off.is_multiple_of(4)) {
         return None;
     }
-    let bytes = u64::from(stride).checked_mul(u64::from(records))?;
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 
@@ -570,11 +576,14 @@ pub(crate) enum Bound {
 /// By hash, in order.
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    "1a90e86251be0059", // IndirectApplyDiffusionInScattering: 58,320 at 2160p Quality, ~130,000 native
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: as 1a90e86251be0059
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
@@ -705,6 +714,48 @@ pub(crate) fn guard_enabled() -> bool {
 pub(crate) fn guarded(hash: &str) -> bool {
     GUARDED.binary_search(&hash).is_ok()
 }
+
+/// `LARP_GUARD_MESH_INDIRECT=1`: indirect mesh dispatches go through the clamp
+/// ([`bound_mesh`]) instead of running the title's records as they are. Off by
+/// default. RX 7900 XT hangs (device removed, no page fault) stop inside
+/// indirect mesh draws; a record the title has not filled (all ones) asks for
+/// four billion groups.
+pub(crate) fn mesh_guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_GUARD_MESH_INDIRECT").is_ok_and(|s| s.trim() == "1");
+        if on {
+            tracing::info!(
+                "indirect mesh dispatches go through the argument clamp (LARP_GUARD_MESH_INDIRECT=1): a record over \
+                 65,535 groups runs empty, y and z are cut to 1, and the list's budget bounds the rest"
+            );
+        }
+        on
+    })
+}
+
+/// [`mesh_guard_enabled`]: the `records` mesh records at `src` (each `stride`
+/// bytes, a count at `count` if given) clamped into the list's scratch
+/// space, as [`bound_guarded`] does for dispatches. The clamp's mesh branch
+/// runs a record over 65,535 groups empty, cuts y and z to 1, and charges
+/// 128 threads a group to the list's budget; the largest group count asked
+/// goes to the budget words the host reports ("indirect mesh dispatches").
+pub(crate) fn bound_mesh(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    stride: u32,
+    records: u32,
+    count: Option<(&ID3D12Resource, u64)>,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (MESH_KIND, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
+
+/// The clamp's kind for a mesh record (`draw.rs`'s `MESH`).
+const MESH_KIND: u32 = 10;
 
 /// Copy the active records into list-owned scratch space. Preserve the
 /// caller's count buffer and stride, and reuse the existing GPU budget.
@@ -947,6 +998,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oversized_scattering_and_trail_passes_split_in_parts() {
+        // skuza-oss/vodka #2652: these ask for more than 65,535 x groups (the trail map for
+        // 65,536 at any size, the scattering pair from 2160p Quality up), which is over the
+        // D3D12 limit for one dispatch dimension.
+        assert!(OVER.windows(2).all(|pair| pair[0] < pair[1]), "OVER must be sorted for its binary search");
+        for hash in ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"] {
+            assert_eq!(bounded(hash), None, "{hash}");
+        }
+    }
+
+    #[test]
     fn expand_rect_vertices_scales_three_to_six() {
         assert_eq!(expand_rect_vertices(0), 0);
         assert_eq!(expand_rect_vertices(1), 0);
@@ -966,6 +1028,25 @@ mod tests {
         assert_eq!(validate_layout((1, 16, 1), 0, None), None);
         assert_eq!(validate_layout((0, 16, 1), 2, None), None);
         assert_eq!(validate_layout((0, 16, 1), 0, Some(2)), None);
+    }
+
+    #[test]
+    fn native_mesh_records_validate_stride_without_the_scratch_size_limit() {
+        assert_eq!(record_bytes(MESH_KIND, 8, 1), None);
+        assert_eq!(record_bytes(MESH_KIND, 14, 1), None);
+        assert_eq!(record_bytes(MESH_KIND, 16, 2), Some(32));
+        assert_eq!(record_bytes(MESH_KIND, 12, u32::MAX), Some(12 * u64::from(u32::MAX)));
+        assert_eq!(validate_layout((MESH_KIND, 12, u32::MAX), 0, None), None);
+    }
+
+    #[test]
+    fn validate_layout_accepts_mesh_records_for_the_mesh_guard() {
+        // `bound_mesh`: three dwords a record (x, y, z), or a longer stride.
+        assert_eq!(validate_layout((MESH_KIND, 12, 4), 0, None), Some(48));
+        assert_eq!(validate_layout((MESH_KIND, 16, 2), 4, Some(8)), Some(32));
+        assert_eq!(validate_layout((MESH_KIND, 8, 1), 0, None), None);
+        assert_eq!(validate_layout((MESH_KIND, 14, 1), 0, None), None);
+        assert_eq!(validate_layout((MESH_KIND, 12, 1), 2, None), None);
     }
 
     #[test]

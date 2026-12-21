@@ -1,4 +1,4 @@
-//! The GTA VI v1.0.2.1 patches. Each group is one function returning (rva, expected bytes, new bytes) edits;
+//! The game v1.0.2.1 patches. Each group is one function returning (rva, expected bytes, new bytes) edits;
 //! `patch_list` collects the groups the options ask for and checks every expected byte first (a different
 //! game build, or an exe that is already patched, changes nothing). To add a fix: write a group function,
 //! call it from `patch_list` under its option, add the key to options.rs.
@@ -6,7 +6,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
-use crate::options::{DisableUpscaling, Options};
+use crate::options::{DisableUpscaling, Options, SAFEZONE_VANILLA_MIN};
 use crate::sys::*;
 use crate::tiles;
 
@@ -142,8 +142,52 @@ fn menu_cave(w: u32, h: u32, s: f64, state: usize) -> Vec<u8> {
     }
     c.extend(hex("56574883ec68e9")); // the replaced entry: push rsi; push rdi; sub rsp, 0x68
     c.extend(rel(SETVP + 6, MENU_CAVE + c.len() + 4));
-    assert!(c.len() <= DEVICE_SLOT - MENU_CAVE, "past the end of the .text page tail");
+    assert!(c.len() <= SAFEZONE_CAVE - MENU_CAVE, "past SAFEZONE_CAVE in .text page tail");
     c
+}
+
+/// Safe zone slider range: lowers Settings -> Display -> Safe Zone's per-axis minimums and the 0.70 clamp.
+/// At SAFEZONE_CAVE: +0x00 [min_x, min_y, 1.0, 1.0], +0x10 clamp_x, +0x14 clamp_y, +0x18 hook stub.
+const SAFEZONE_CAVE: usize = 0x5F40D00;
+const SAFEZONE_VANILLA_CLAMP: f64 = 0.70;
+const SAFEZONE_MIN_DATA: usize = 0x6C591E4;
+const SAFEZONE_SLIDER_STORE: usize = 0x2398522;
+const SAFEZONE_CLAMP_X: usize = 0x22C2B57;
+const SAFEZONE_CLAMP_Y: usize = 0x22C2B65;
+const SAFEZONE_CLAMP_ORIG: usize = 0x615A200;
+
+fn safezone_bounds_cave(min_x: f64, min_y: f64) -> (Vec<u8>, usize, usize, usize) {
+    let mut a = Asm { at: SAFEZONE_CAVE, c: vec![], labels: vec![], fix: vec![] };
+    a.l("bounds");
+    for v in [min_x, min_y, 1.0, 1.0] {
+        a.c.extend(f32b(v));
+    }
+    a.l("clamp_x").c.extend(f32b(min_x.min(SAFEZONE_VANILLA_CLAMP)));
+    a.l("clamp_y").c.extend(f32b(min_y.min(SAFEZONE_VANILLA_CLAMP)));
+    a.l("code")
+        .j("c5f81005", "bounds")
+        .b("c5f8114650")
+        .b("e9").to(SAFEZONE_SLIDER_STORE + 5);
+    a.resolve();
+    assert!(a.c.len() <= DEVICE_SLOT - SAFEZONE_CAVE, "past DEVICE_SLOT in .text page tail");
+    let (clamp_x, clamp_y, code) = (a.rva("clamp_x"), a.rva("clamp_y"), a.rva("code"));
+    (a.c, clamp_x, clamp_y, code)
+}
+
+fn safezone_range(min_x: f64, min_y: f64) -> Vec<Patch> {
+    let (cave, clamp_x, clamp_y, code) = safezone_bounds_cave(min_x, min_y);
+    let mut jmp = vec![0xe9];
+    jmp.extend(rel(code, SAFEZONE_SLIDER_STORE + 5));
+    let clamp = |at: usize, op: &str, to: usize| {
+        (at, [hex(op), rel(SAFEZONE_CLAMP_ORIG, at + 8).to_vec()].concat(), [hex(op), rel(to, at + 8).to_vec()].concat())
+    };
+    vec![
+        (SAFEZONE_CAVE, vec![0; cave.len()], cave),
+        (SAFEZONE_MIN_DATA, f32b(SAFEZONE_VANILLA_MIN).to_vec(), f32b(min_x.min(min_y)).to_vec()),
+        (SAFEZONE_SLIDER_STORE, hex("c5f8114650"), jmp),
+        clamp(SAFEZONE_CLAMP_X, "c5f82e0d", clamp_x),
+        clamp(SAFEZONE_CLAMP_Y, "c5f82e15", clamp_y),
+    ]
 }
 
 /// The settings' output size (+0x204/+0x208, from settings.xml, matched against the mode list) handed to the screen
@@ -202,6 +246,13 @@ fn pool_px(o: &Options) -> Option<u64> {
     (render > 3840 * 2160 || ui > 6450 * 2700).then_some(render.max(ui))
 }
 
+const RENDER_HEAP_MAX: u64 = 0xfff0_0000;
+
+fn scaled_render_heap(current: u64, px: u64) -> (u64, bool) {
+    let raw = (current * px / (3840 * 2160) + 0xfffff) & !0xfffff;
+    (raw.min(RENDER_HEAP_MAX), raw >= RENDER_HEAP_MAX)
+}
+
 /// Resolution and aspect: preset table, pool assert, UI composite projection, default viewport, in-game screen
 /// rectangle, camera aspect (3D and cutscenes), FOV aspect factor.
 fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, hosted: bool, read: Read) -> Option<Vec<Patch>> {
@@ -232,7 +283,7 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
     // 4K output at 2/3; past that grow it with the pixel count (7680x4320: a 59 MB target failed in it, int3 at
     // +0x2219650; 3440x1440 rendered natively failed there too).
     let heap = |row: usize| 0x6186250 + row + 8 + 2 * 8;
-    // KIttycar (`hosted`): its own capacities patch these heap rows, the page pool's count and the back buffers' block from
+    // VODKA (`hosted`): its own capacities patch these heap rows, the page pool's count and the back buffers' block from
     // the output it was given, at sites it checks against the stock bytes; patching them here first would make those
     // checks fail and leave the smaller sizes. Only the resolution, aspect and UI patches below are made then.
     if !hosted {
@@ -240,14 +291,18 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
         let mut x_size = u64::from_le_bytes(x_cur[..].try_into().unwrap());
         if let Some(px) = pool_px {
             // Its allocator keeps the size in 32 bits (+0x554f6d3), so stay under 4 GB (8796 MB wrapped to 604 MB).
-            x_size = ((x_size * px / (3840 * 2160) + 0xfffff) & !0xfffff).min(0xfff0_0000);
+            let (grown, at_limit) = scaled_render_heap(x_size, px);
+            x_size = grown;
             p.push((heap(0x50), x_cur, x_size.to_le_bytes().to_vec()));
             // Even 4 GB is not enough for native 8K (VICTORY_RENDER_SCALE=1). The target allocator (+0x193e1df) can take
             // title memory directly (+0x5f3fcc0) and only falls back to that heap when the call fails; the game picks
-            // that path per resource (flag 0x40, [rsi+0x45] bit 4) and frees by the heap bit it sets (+0x193e274), so
-            // send every target there first.
-            p.push((0x193e1e3, hex("7514"), hex("eb14")));
-            p.push((0x193e202, hex("742c"), hex("9090")));
+            // that path per resource (flag 0x40, [rsi+0x45] bit 4) and frees by the heap bit it sets (+0x193e274).
+            // Only divert all targets when the grown heap hits its 4 GB cap: doing so at smaller sizes made
+            // Scaleform gradients and highlights invisible on PengVIn.
+            if at_limit {
+                p.push((0x193e1e3, hex("7514"), hex("eb14")));
+                p.push((0x193e202, hex("742c"), hex("9090")));
+            }
             // The second pool (in 64 KB pages) grows in memory_only: its page array has to move first.
         }
         // Series S (row 0: 1277 MB) runs out at any custom output with the 4K-proportion UI (2560x1080: a 2 MB target, int3
@@ -273,7 +328,7 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
     p.push((0x1de411f, hex("490f44c7490f44f6"), hex("4c89f8904c89f690")));
     // Series S (eax) also keeps its UI plane's two buffers there (UI size; 5120x2160 at 2560x1080 failed in 82 MB).
     // Targets are padded (a 3440x1440 one takes 3456x1536): 8 bytes/px ran out at 3440x1440, so 12.
-    // KIttycar (`hosted`) sizes this block itself (apps/larp hooks' backbuffer_budget).
+    // VODKA (`hosted`) sizes this block itself (apps/larp hooks' backbuffer_budget).
     if !hosted {
         let mut pool_s = (((rx as u64 * ry as u64 + uw as u64 * uh as u64) * 12 + 0x200000 + 0xffff) & !0xffff).max(0x5200000) as u32;
         let mut pool_x = if pool > 0x4000000 { pool.max(0x5200000) } else { 0x4000000 };
@@ -499,7 +554,12 @@ fn hud_k(o: &Options) -> Option<f64> {
     // 4K proportions (ui_scale), then hud_scale on top: 0.8 = 20% smaller. The UI target
     // can't be wider or taller than 16384 (the largest 2D texture), so very wide screens get a slightly larger UI.
     let k = (ui_scale(rx, ry) / o.hud_scale.unwrap_or(1.0)).min(16384.0 / rx.max(ry) as f64);
-    ((k - 1.0).abs() > 1e-3).then_some(k)
+    if (k - 1.0).abs() > 1e-3 {
+        return Some(k);
+    }
+    // At 4K proportions off 16:9 the unscaled UI drifts the pause map's cursor ring instead of scrolling the map.
+    // A 1% smaller layout takes the scaled UI path, which keeps the ring centred.
+    (rx as u64 * 9 != ry as u64 * 16).then_some(1.01)
 }
 
 /// Tiny assembler: bytes at RVA `at`, rel32 to RVAs or to labels resolved by `done`.
@@ -869,6 +929,11 @@ pub fn patch_list(o: &Options, read: Read) -> Result<Vec<Patch>, Vec<usize>> {
             }
         }
     }
+    if o.safezone_min_x.is_some() || o.safezone_min_y.is_some() {
+        let min_x = o.safezone_min_x.unwrap_or(SAFEZONE_VANILLA_MIN);
+        let min_y = o.safezone_min_y.unwrap_or(SAFEZONE_VANILLA_MIN);
+        p.extend(safezone_range(min_x, min_y));
+    }
     let bad = differing(&p, read);
     if bad.is_empty() { Ok(p) } else { Err(bad) }
 }
@@ -956,10 +1021,26 @@ fn version_ok(o: &Options, id: (u32, u32)) -> bool {
 
 /// True when the options ask for any patch at all.
 pub fn wanted(o: &Options) -> bool {
-    o.res.is_some() || o.fov.is_some() || o.disable_upscaling != DisableUpscaling::Off
+    o.res.is_some()
+        || o.fov.is_some()
+        || o.disable_upscaling != DisableUpscaling::Off
+        || o.safezone_min_x.is_some()
+        || o.safezone_min_y.is_some()
 }
 
-/// game_dir from victory.toml (VICTORY_CONFIG, the working directory, or next to this dll).
+/// The first `<Executable Name="...">` of a title manifest, when it is a bare `.exe` file name.
+fn manifest_exe(t: &str) -> Option<&str> {
+    let tag = &t[t.find("<Executable ")?..];
+    let tag = &tag[..tag.find('>')?];
+    let at = tag.find("Name=")? + 5;
+    let quote = tag[at..].chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let rest = &tag[at + 1..];
+    let name = &rest[..rest.find(quote)?];
+    (!name.is_empty() && !name.contains(['/', '\\', ':']) && name.to_ascii_lowercase().ends_with(".exe")).then_some(name)
+}
+
+/// The executable that game_dir's manifest names; game_dir from victory.toml (VICTORY_CONFIG, the working
+/// directory, or next to this dll).
 fn game_exe() -> Option<PathBuf> {
     let cands = [std::env::var_os("VICTORY_CONFIG").map(PathBuf::from), Some(PathBuf::from("victory.toml")), Some(dll_dir().join("victory.toml"))];
     for c in cands.into_iter().flatten() {
@@ -967,7 +1048,9 @@ fn game_exe() -> Option<PathBuf> {
             for l in t.lines() {
                 if let Some((k, v)) = l.split_once('=') && k.trim() == "game_dir" {
                     let v = v.trim().trim_matches(|c| c == '\'' || c == '"');
-                    return Some(PathBuf::from(v).join("game_scarlett_master.exe"));
+                    let dir = PathBuf::from(v);
+                    let manifest = std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok()?;
+                    return Some(dir.join(manifest_exe(&manifest)?));
                 }
             }
         }
@@ -1005,7 +1088,7 @@ fn peek(addr: usize, n: usize) -> Option<Vec<u8>> {
     (ok != 0 && got == n).then_some(v)
 }
 
-/// KIttycar: whether the patcher's writes may still land, for a host that has to size memory from the outcome
+/// VODKA: whether the patcher's writes may still land, for a host that has to size memory from the outcome
 /// ([`settle`]). The patcher claims it before its first write; a host that settles first closes it.
 pub(crate) struct Gate(std::sync::atomic::AtomicU8);
 
@@ -1065,7 +1148,7 @@ pub(crate) static GATE: Gate = Gate::new();
 
 pub fn memory_patcher(o: Options) {
     let start = std::time::Instant::now();
-    // KIttycar: built into kittycar.exe, whose own image is large enough to look like a candidate; skip it.
+    // VODKA: built into vodka.exe, whose own image is large enough to look like a candidate; skip it.
     let own = unsafe { crate::sys::GetModuleHandleW(std::ptr::null()) } as usize;
     let (mut hud_mem, mut hud_tried): (Option<(usize, usize)>, bool) = (None, false); // (image base, stub page)
     let (mut pages_mem, mut pages_tried): (Option<(usize, usize)>, bool) = (None, false); // (image base, page array)
@@ -1100,7 +1183,7 @@ pub fn memory_patcher(o: Options) {
                     if hud_mem.is_none() { eprintln!("uw: no memory near the game for the HUD scale"); }
                 }
                 let hud_at = hud_mem.filter(|h| h.0 == base).map(|h| h.1 - base);
-                // KIttycar (`hosted`) grows the page pool itself.
+                // VODKA (`hosted`) grows the page pool itself.
                 if !pages_tried && !o.hosted && pool_px(&o).is_some() && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
                     pages_tried = true;
                     pages_mem = alloc_near(base, &read, PAGES_MEM).map(|m| (base, m));
@@ -1121,7 +1204,12 @@ pub fn memory_patcher(o: Options) {
                     if o.disable_upscaling == DisableUpscaling::Full && list.iter().any(|(at, _, _)| *at == 0x007e_9421 || *at == 0x028e_f69a) {
                         eprintln!("uw: disable_upscaling = full: disabled active FSR_4K/upscaler patch in memory");
                     }
-                    // KIttycar: nothing between begin and finish but the writes (a host settling waits for finish).
+                    if list.iter().any(|(at, _, _)| *at == SAFEZONE_CAVE) {
+                        let min_x = o.safezone_min_x.unwrap_or(SAFEZONE_VANILLA_MIN);
+                        let min_y = o.safezone_min_y.unwrap_or(SAFEZONE_VANILLA_MIN);
+                        eprintln!("uw: safe zone slider min set to x={min_x}, y={min_y} (vanilla {SAFEZONE_VANILLA_MIN})");
+                    }
+                    // VODKA: nothing between begin and finish but the writes (a host settling waits for finish).
                     if !GATE.begin() {
                         eprintln!("uw: the host went on without the patches; none made");
                         return;
@@ -1295,7 +1383,7 @@ mod tests {
         // Known build is accepted even without scanning sections
         assert!(super::is_game_image((0x6AF783D4, 0xB06D000), &read));
         // Unknown build with .exe export name is accepted
-        img[0x240..0x240 + 25].copy_from_slice(b"game_scarlett_master.exe\0");
+        img[0x240..0x240 + 25].copy_from_slice(b"some_console_title_x.exe\0");
         assert!(super::is_game_image((0x11111111, 0xB06D000), &|rva, n| img.get(rva..rva + n).map(|b| b.to_vec())));
         // Unknown build with .xbld section is accepted even without export name
         img[0x240..0x240 + 16].copy_from_slice(b"nvgpucomp64.dll\0");
@@ -1334,7 +1422,7 @@ mod output_tests {
     fn output_dump() {
         let (at, old, new) = super::output(7680, 4320);
         assert_eq!((at, old.len(), new.len()), (0x224352b, 61, 61));
-        std::fs::write("/tmp/out_patch.bin", &new).unwrap();
+        std::fs::write(std::env::temp_dir().join("out_patch.bin"), &new).unwrap();
     }
 
     #[test]
@@ -1352,6 +1440,55 @@ mod output_tests {
 
 #[cfg(test)]
 mod pool_tests {
+    #[test]
+    fn v011_pause_map_layout_nudges_only_unscaled_non_16_9_sizes() {
+        let o = |res| crate::options::Options { res: Some(res), ..Default::default() };
+        assert_eq!(super::hud_k(&o((5120, 2160))), Some(1.01));
+        assert_eq!(super::hud_k(&o((5160, 2160))), Some(1.01));
+        assert_eq!(super::hud_k(&o((3840, 2160))), None);
+    }
+
+    #[test]
+    fn v010_target_heap_diversion_is_only_needed_at_the_four_gib_cap() {
+        let base = 0x8970_0000;
+        let (small, small_capped) = super::scaled_render_heap(base, 3440 * 1440 * 9 / 4);
+        assert!(!small_capped && small < super::RENDER_HEAP_MAX);
+        let (native_8k, large_capped) = super::scaled_render_heap(base, 7680 * 4320 * 9 / 4);
+        assert!(large_capped && native_8k == super::RENDER_HEAP_MAX);
+
+        let resolution_patches = |res| {
+            let x_heap = 0x6186250 + 0x50 + 8 + 2 * 8;
+            let read = |at: usize, n: usize| {
+                Some(if at == x_heap { base.to_le_bytes().to_vec() } else { vec![0; n] })
+            };
+            let o = crate::options::Options {
+                res: Some(res),
+                disable_upscaling: crate::options::DisableUpscaling::Full,
+                ..Default::default()
+            };
+            super::resolution(res, super::ui_size(&o).unwrap(), super::pool_px(&o), false, &read).unwrap()
+        };
+        let diverted = |patches: &[super::Patch]| patches.iter().any(|p| p.0 == 0x193e1e3 || p.0 == 0x193e202);
+        assert!(!diverted(&resolution_patches((3440, 1440))));
+        assert!(diverted(&resolution_patches((7680, 4320))));
+    }
+
+    #[test]
+    fn v011_safezone_patch_controls_each_axis_and_is_requested_alone() {
+        let o = crate::options::Options { safezone_min_x: Some(0.5), ..Default::default() };
+        let expected = super::safezone_range(0.5, super::SAFEZONE_VANILLA_MIN);
+        let read = |at: usize, n: usize| {
+            expected.iter().find(|p| p.0 == at && p.1.len() == n).map(|p| p.1.clone())
+        };
+        let patches = super::patch_list(&o, &read).unwrap();
+        assert_eq!(patches.len(), 5);
+        assert!(super::wanted(&o));
+        assert_eq!(f32::from_le_bytes(patches[0].2[0..4].try_into().unwrap()), 0.5);
+        assert_eq!(f32::from_le_bytes(patches[0].2[4..8].try_into().unwrap()), 0.93);
+        assert_eq!(f32::from_le_bytes(patches[0].2[16..20].try_into().unwrap()), 0.5);
+        assert_eq!(f32::from_le_bytes(patches[0].2[20..24].try_into().unwrap()), 0.7);
+    }
+
     fn pool_after(cur: &str) -> Option<Vec<u8>> {
         let cur = super::hex(cur);
         let read = |at: usize, n: usize| Some(if at == 0x247ad45 { cur.clone() } else { vec![0; n] });
@@ -1371,7 +1508,7 @@ mod pool_tests {
     }
 
     #[test]
-    fn hosted_leaves_the_capacities_to_kittycar() {
+    fn hosted_leaves_the_capacities_to_vodka() {
         // Stock bytes at every capacity site, so an unhosted run would patch them all.
         let read = |at: usize, n: usize| {
             Some(match at {

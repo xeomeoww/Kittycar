@@ -1,7 +1,7 @@
 //! Host pipelines are made by workers, from the start on: every pipeline
 //! the list of an earlier run names ([`listed`], `super::created`) and
-//! every one the title creates is queued at once, and the title is kept at
-//! its menu until the queue is empty ([`holding_input`]), with the count
+//! every one the title creates is queued at once. Startup workers continue
+//! until the queue drains ([`startup_active`]), with the count
 //! across the top of the picture ([`progress`]). Translating a shader and
 //! the host driver's compile take from milliseconds to seconds each, and
 //! the title draws with any of its 84,000 pipelines with no word before:
@@ -109,7 +109,7 @@ fn preload_no_depth_mode() -> PreloadNoDepthMode {
 
 /// Minimum free physical RAM and Windows commit headroom required to keep
 /// unseen `graphics_no_depth` PSOs resident in RAM (4 GiB in `Auto`, 1.5 GiB
-/// in `All`; `drawn`/bake/cull use 2 GiB in `Auto`/`Shadows`/`Drawn`).
+/// in `Force`; drawn/bake/cull use 2 GiB outside `Force`).
 const PRELOAD_UNSEEN_FLOOR_BYTES: u64 = 4 << 30;
 const PRELOAD_DRAWN_FLOOR_BYTES: u64 = 2 << 30;
 const PRELOAD_ALL_FLOOR_BYTES: u64 = 1536 << 20;
@@ -140,6 +140,28 @@ fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
     }
 }
 
+/// The card's use, in tenths of its budget, past which no more pipelines
+/// are kept at startup: the rest load on demand. Each kept host pipeline's
+/// code lies in the card's memory in no pool (`crate::cardmem`'s summary),
+/// and the RAM floors above never see it. `drawn-pipelines.txt` grows with
+/// every session, so a warm start kept thousands more than the first
+/// (`drawn_preloads` 12 on one start, 3,804 after a 2.5 h session) before
+/// the world loaded. They took the room the world's copies are placed in
+/// (`cardmem::may_place`, under four fifths), which went to the PC's
+/// memory instead. With frame generation's context on top, an 8-12 GB card
+/// was removed (0x887A0006) on the warm start only. Six tenths leaves the
+/// copies a fifth of the budget under their own cap.
+const PRELOAD_CARD_TENTHS: u64 = 6;
+
+/// Whether the card's `(budget, used)` leaves room to keep another
+/// preloaded pipeline ([`PRELOAD_CARD_TENTHS`]). With no figures, it does.
+fn card_allows_preload(card: Option<(u64, u64)>) -> bool {
+    match card {
+        Some((budget, used)) => used <= budget / 10 * PRELOAD_CARD_TENTHS,
+        None => true,
+    }
+}
+
 // Tequila's optional broader retention, with the same physical and commit
 // safeguards as normal preloading. Quad variants are substantially more
 // expensive, so only the explicit "all" mode includes them.
@@ -161,7 +183,10 @@ fn extra_retention(variant: bool) -> bool {
         return false;
     }
     static EXHAUSTED: AtomicBool = AtomicBool::new(false);
-    if EXHAUSTED.load(Ordering::Relaxed) { return false; }
+    // Extra retention must not bypass a card stop from either preload group.
+    if PRELOAD.card_stopped.load(Ordering::Relaxed) || EXHAUSTED.load(Ordering::Relaxed) {
+        return false;
+    }
     if !avail_memory_headroom().is_some_and(|(commit, physical)| commit.min(physical) >= PRELOAD_UNSEEN_FLOOR_BYTES) {
         if !EXHAUSTED.swap(true, Ordering::Relaxed) {
             tracing::info!("pipelines: stopped extra graphics retention at the 4 GiB memory floor");
@@ -171,49 +196,99 @@ fn extra_retention(variant: bool) -> bool {
     true
 }
 
-static PRELOAD_RAM_CHECKS: AtomicU64 = AtomicU64::new(0);
-static PRELOAD_UNSEEN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
-static PRELOAD_DRAWN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+// Drawn and unseen pipelines have different RAM floors. With a shared
+// counter, alternating requests can put every sample in the same group.
+struct PreloadGroup {
+    checks: AtomicU64,
+    exhausted: AtomicBool,
+}
+
+impl PreloadGroup {
+    const fn new() -> Self {
+        Self { checks: AtomicU64::new(0), exhausted: AtomicBool::new(false) }
+    }
+}
+
+struct PreloadChecks {
+    drawn: PreloadGroup,
+    unseen: PreloadGroup,
+    card_stopped: AtomicBool,
+}
+
+impl PreloadChecks {
+    const fn new() -> Self {
+        Self {
+            drawn: PreloadGroup::new(),
+            unseen: PreloadGroup::new(),
+            card_stopped: AtomicBool::new(false),
+        }
+    }
+
+    fn allows(
+        &self,
+        tier: u8,
+        floor: u64,
+        memory: impl FnOnce() -> Option<(u64, u64)>,
+        figures: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> bool {
+        let group = if tier == TIER_DRAWN { &self.drawn } else { &self.unseen };
+        if self.card_stopped.load(Ordering::Relaxed) || group.exhausted.load(Ordering::Relaxed) {
+            return false;
+        }
+        const SAMPLE_STRIDE: u64 = 32;
+        if group.checks.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
+            let headroom = memory();
+            if !headroom_allows_preload(headroom, floor) {
+                if !group.exhausted.swap(true, Ordering::Relaxed) {
+                    let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
+                    tracing::info!(
+                        tier,
+                        floor_mb = floor >> 20,
+                        avail_commit_mb = commit_mb,
+                        avail_phys_mb = phys_mb,
+                        "pipelines: RAM headroom reached preload safety floor; remaining pipelines in this group will load on demand"
+                    );
+                }
+                return false;
+            }
+            let card = figures();
+            if !card_allows_preload(card) {
+                if !self.card_stopped.swap(true, Ordering::Relaxed) {
+                    let (budget_mb, used_mb) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
+                    tracing::info!(
+                        tier,
+                        card_used_mb = used_mb,
+                        card_budget_mb = budget_mb,
+                        ceiling_mb = (budget_mb / 10) * PRELOAD_CARD_TENTHS,
+                        "pipelines: card memory reached the preload ceiling; the remaining preloads load on demand"
+                    );
+                }
+                return false;
+            }
+        }
+        true
+    }
+}
+
+static PRELOAD: PreloadChecks = PreloadChecks::new();
 static PRELOAD_RAM_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn preload_allowed_for(tier: u8) -> bool {
-    let mode = preload_no_depth_mode();
-    let Some(floor) = preload_floor_for(mode, tier) else {
+    let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier) else {
         return false;
     };
-    let exhausted = if tier == TIER_DRAWN {
-        &PRELOAD_DRAWN_EXHAUSTED
-    } else {
-        &PRELOAD_UNSEEN_EXHAUSTED
-    };
-    if exhausted.load(Ordering::Relaxed) {
+    let allowed = PRELOAD.allows(tier, floor, avail_memory_headroom, || {
+        crate::cardmem::figures().map(|f| (f.budget, f.used))
+    });
+    if !allowed {
         PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
-        return false;
     }
-    const SAMPLE_STRIDE: u64 = 32;
-    if PRELOAD_RAM_CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
-        let headroom = avail_memory_headroom();
-        if !headroom_allows_preload(headroom, floor) {
-            if !exhausted.swap(true, Ordering::Relaxed) {
-                let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
-                tracing::info!(
-                    tier,
-                    floor_mb = floor >> 20,
-                    avail_commit_mb = commit_mb,
-                    avail_phys_mb = phys_mb,
-                    "pipelines: RAM headroom reached preload safety floor; remaining unseen graphics_no_depth PSOs will load on demand"
-                );
-            }
-            PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-    }
-    true
+    allowed
 }
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
-    shaders: Vec<Arc<Shader>>,
+    pub(super) shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_NO_DEPTH_OTHER`]).
@@ -1256,7 +1331,7 @@ fn queue(p: &Arc<Pending>) {
 
 /// Lazy mode skips replay of the full creation list. Still prepare the
 /// pipelines a cutscene cannot afford to wait on during its first shots.
-fn lazy_pipelines() -> bool {
+pub(super) fn lazy_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_LAZY_PIPELINES")
@@ -1274,6 +1349,10 @@ fn prior_draws() -> &'static HashSet<String> {
 
 fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
     !lazy || compute || tier == TIER_DRAWN
+}
+
+pub(super) fn preload_for_offline(lazy: bool, compute: bool, drawn_or_critical: bool) -> bool {
+    preload_on_creation(lazy, compute, if drawn_or_critical { TIER_DRAWN } else { TIER_NONE })
 }
 
 /// Compute dispatches are synchronous. Deferring them to their first
@@ -1336,7 +1415,7 @@ fn listed() {
         // disk are passed over undescribed (`Pending::make`).
         super::manifest::load();
         let list = super::created::list();
-        let containers = super::created::containers();
+        let mut containers = super::created::containers();
         let with_variant = super::created::quads();
         let drawn_keys = prior_draws();
         let target_sets: HashSet<String> = list
@@ -1349,7 +1428,7 @@ fn listed() {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
-                .map(|(stage, hash)| containers.get(hash).map(|container| super::shader(stage, container)))
+                .map(|(stage, hash)| containers.get_mut(hash).map(|container| container.resolve(stage)))
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
@@ -1396,19 +1475,11 @@ fn listed() {
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title is kept at its menu ([`holding_input`]).
+/// Initial compilation stays in burst mode through the first uninterrupted
+/// empty interval, including when the player has already pressed Start.
 static HOLD: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title gets no input yet: from its first creation of a
-/// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
-/// with the listed pipelines queued. The title's menu shows and its world
-/// does not start; the menu's own first batch is created within 4 s of
-/// the first creation (58,003 graphics pipelines), far
-/// faster than the workers make it, so a queue that long empty has no
-/// more coming before a button is pressed. Held once: the pipelines the title creates
-/// later (the second batch of a first run, with no list; tens in play)
-/// are made beside the title.
-pub fn holding_input() -> bool {
+pub(super) fn startup_active() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 
@@ -1507,6 +1578,7 @@ fn progress() {
                         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
                         kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
                         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
+                        preload_card_stopped = PRELOAD.card_stopped.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     super::shed_dxil();
@@ -1524,7 +1596,7 @@ fn progress() {
             let visible = !hide_banner && (hold || (!startup_only && of >= SHOWN_FROM));
             if visible && shown != Some((made, of)) {
                 shown = Some((made, of));
-                crate::overlay::show_at_top(progress_panel(made, of));
+                crate::overlay::show_progress(progress_panel(made, of));
             } else if !visible && shown.take().is_some() {
                 crate::overlay::hide_top();
             }
@@ -1537,27 +1609,13 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it.
-fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
-    use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
-    let count = format!("{made} / {of}");
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    Panel {
-        columns: COLUMNS,
-        rows: vec![
-            Row {
-                band: Band::Plain,
-                spans: vec![
-                    Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
-                    Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
-                ],
-            },
-            Row {
-                band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: 4 },
-                spans: Vec::new(),
-            },
-        ],
+/// The progress card: what is being made, its count, and a bar under it.
+fn progress_panel(made: u64, of: u64) -> larp_overlay::Notice {
+    larp_overlay::Notice::Progress {
+        headline: larp_overlay::lang::tr("Preparing shaders").into(),
+        detail: Some(larp_overlay::lang::tr("Compiling pipelines").into()),
+        done: (of != 0).then_some((made, of)),
+        warning: None,
     }
 }
 
@@ -1670,7 +1728,8 @@ impl Queue {
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
-        if prev >= priority {
+        // A worker may have released the pipeline since queue() checked warmed.
+        if prev >= priority || (priority == QUEUED && p.warmed.load(Ordering::Relaxed)) {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
@@ -1782,13 +1841,14 @@ fn start(p: &Arc<Pending>, priority: u8) {
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
-/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+/// (`!bulk_building()`): by the CPU's compute ([`larp_core::cpu::Tuning::in_world`];
+/// MiniXS #501 — 2 on a 6C/12T Zen 3; `(logical / 6).clamp(1, 3)` on an unknown
+/// CPU), overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default = larp_core::cpu::tuning().in_world;
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -1801,10 +1861,7 @@ fn in_world_worker_cap() -> usize {
 
 fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
-    })
+    *CAP.get_or_init(|| larp_core::cpu::tuning().in_world_requested.max(in_world_worker_cap()))
 }
 
 /// Whether burst worker `index` leaves once the startup menu hold ends
@@ -1818,7 +1875,7 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
     let cap = in_world_worker_cap();
     let req_cap = in_world_requested_cap();
     loop {
-        if leaves(worker, steady, holding_input()) {
+        if leaves(worker, steady, startup_active()) {
             queue.done(worker);
             return None;
         }
@@ -1930,18 +1987,18 @@ pub(crate) fn left_out_on_amd(hash: &str) -> bool {
 static GLASS_SAFE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Records whether the AMD host's `device` id is an RDNA 3 discrete card
-/// (`0x7440`-`0x74FF`: Navi 31-33). RDNA 2 (`0x73A0`-`0x743F`) faults in
-/// `amdxc64` on `cad3ecfdcdcf2a7d` (#41, #47).
+/// (`0x7440`-`0x74FF` plus RX 7600M XT `0x73F0`: Navi 31-33). RDNA 2 (`0x73A0`-`0x743F`)
+/// faults in `amdxc64` on `cad3ecfdcdcf2a7d` (#41, #47).
 pub fn set_glass_safe_device(device: u32) {
     GLASS_SAFE.store(glass_safe_device(device), std::sync::atomic::Ordering::Relaxed);
 }
 
 fn glass_safe_device(device: u32) -> bool {
-    matches!(device, 0x7440..=0x74FF)
+    device == 0x73F0 || matches!(device, 0x7440..=0x74FF)
 }
 
 /// Whether one of `shaders` is left out on an AMD card ([`left_out_on_amd`]).
-fn crashes_amd(shaders: &[Arc<Shader>]) -> bool {
+pub(super) fn crashes_amd(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| left_out_on_amd(&s.hash))
 }
 
@@ -1959,16 +2016,17 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
-/// Steady worker count: three quarters of logical processors, capped by RAM.
-fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    (logical * 3 / 4).clamp(2, 24).min(memory_cap(ram_gib)).max(2)
+/// Steady worker count: the CPU's ([`larp_core::cpu::Tuning::compile_steady`],
+/// three quarters of logical processors on an unknown CPU), capped by RAM.
+fn default_workers_for(cpu: &larp_core::cpu::Tuning, ram_gib: Option<u64>) -> usize {
+    cpu.compile_steady.min(memory_cap(ram_gib)).max(2)
 }
 
-/// Startup menu-hold burst worker count: up to 100% of logical processors
-/// (capped at 24 and by RAM) while the title waits at its menu; extra workers
-/// past `steady` exit once the hold ends (`larpcity/larp`).
-fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+/// Startup menu-hold burst worker count: every logical processor (capped at
+/// 24 and by RAM) while the title waits at its menu; extra workers past
+/// `steady` exit once the hold ends (`larpcity/larp`).
+fn hold_workers_for(cpu: &larp_core::cpu::Tuning, ram_gib: Option<u64>) -> usize {
+    cpu.compile_burst.min(memory_cap(ram_gib)).max(default_workers_for(cpu, ram_gib))
 }
 
 /// How many workers make pipelines: returns `(steady, while_held)`.
@@ -1991,7 +2049,10 @@ fn worker_count() -> (usize, usize) {
     };
     let (mut steady, mut while_held) = match asked {
         Some(n) => (n, n),
-        None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
+        None => {
+            let cpu = larp_core::cpu::tuning();
+            (default_workers_for(&cpu, ram_gib), hold_workers_for(&cpu, ram_gib))
+        }
     };
     // AMD's compiler (`amdxc64`) crashed with more at once (larp #208).
     if asked.is_none() && larp_shader::emit::host_is_amd() {
@@ -2339,7 +2400,7 @@ fn workers() -> bool {
                     let mut current_bulk = None;
                     sync_worker_priority(bulk_building(), &mut current_bulk);
                     loop {
-                        if leaves(i, steady, holding_input()) {
+                        if leaves(i, steady, startup_active()) {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
@@ -2429,6 +2490,23 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
+    fn released_pipeline_skips_late_warmup_but_accepts_a_draw() {
+        let mut queue = Queue::new();
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push(&p, QUEUED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+
+        // A second producer passed queue()'s fast check before the worker released the pipeline.
+        assert!(!p.warmed.load(Ordering::Relaxed));
+        assert!(p.release_if_unasked());
+        assert_eq!(queue.push(&p, QUEUED), None);
+        assert!(queue.pop(0).is_none());
+
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+    }
+
+    #[test]
     fn selective_startup_keeps_blocking_dispatches_and_draw_history() {
         assert!(preload_on_creation(true, true, TIER_NONE));
         assert!(preload_on_creation(true, false, TIER_DRAWN));
@@ -2467,6 +2545,7 @@ mod tests {
         assert!(glass_safe_device(0x744C)); // RX 7900 XTX (Navi 31)
         assert!(glass_safe_device(0x747E)); // RX 7800 XT (Navi 32)
         assert!(glass_safe_device(0x7480)); // RX 7600 (Navi 33)
+        assert!(glass_safe_device(0x73F0)); // RX 7600M XT (Navi 33)
         assert!(!glass_safe_device(0x73BF)); // RX 6800/6900 XT (Navi 21, #47)
         assert!(!glass_safe_device(0x73DF)); // RX 6700 XT (Navi 22, #41)
         assert!(!glass_safe_device(0x743F)); // RX 6500 XT (Navi 24)
@@ -2476,18 +2555,23 @@ mod tests {
 
     #[test]
     fn worker_counts_scale_with_cpu_and_ram() {
+        let generic = larp_core::cpu::Tuning::generic;
         // 16 GB PCs cap at 4 workers even on high-core CPUs.
-        assert_eq!(default_workers_for(16, Some(15)), 4);
-        assert_eq!(hold_workers_for(16, Some(15)), 4);
+        assert_eq!(default_workers_for(&generic(16), Some(15)), 4);
+        assert_eq!(hold_workers_for(&generic(16), Some(15)), 4);
         // 32 GB, 12-thread PC: capped at 8 workers (both steady and hold) to avoid RAM exhaustion (#239).
-        assert_eq!(default_workers_for(12, Some(31)), 8);
-        assert_eq!(hold_workers_for(12, Some(31)), 8);
+        assert_eq!(default_workers_for(&generic(12), Some(31)), 8);
+        assert_eq!(hold_workers_for(&generic(12), Some(31)), 8);
         // 64 GB, 16-thread PC: 12 steady, 16 during startup menu hold.
-        assert_eq!(default_workers_for(16, Some(63)), 12);
-        assert_eq!(hold_workers_for(16, Some(63)), 16);
+        assert_eq!(default_workers_for(&generic(16), Some(63)), 12);
+        assert_eq!(hold_workers_for(&generic(16), Some(63)), 16);
         // 128 GB, 32-thread PC: 24 steady and 24 hold.
-        assert_eq!(default_workers_for(32, Some(127)), 24);
-        assert_eq!(hold_workers_for(32, Some(127)), 24);
+        assert_eq!(default_workers_for(&generic(32), Some(127)), 24);
+        assert_eq!(hold_workers_for(&generic(32), Some(127)), 24);
+        // A tuned 8P+8E hybrid (24 threads) on 64 GB: 16 by RAM both ways.
+        let hybrid = larp_core::cpu::Tuning { compile_steady: 20, compile_burst: 24, in_world: 4, in_world_requested: 4, offline: 24 };
+        assert_eq!(default_workers_for(&hybrid, Some(63)), 16);
+        assert_eq!(hold_workers_for(&hybrid, Some(127)), 24);
         // Burst workers only exit once menu hold ends.
         assert!(!leaves(15, 12, true));
         assert!(leaves(15, 12, false));
@@ -2537,5 +2621,55 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn preload_groups_sample_independently() {
+        let checks = PreloadChecks::new();
+        let mut samples = [0; 2];
+        for _ in 0..64 {
+            for (i, tier) in [TIER_DRAWN, TIER_NO_DEPTH_SHADOW].into_iter().enumerate() {
+                let floor = preload_floor_for(PreloadNoDepthMode::Auto, tier).unwrap();
+                assert!(checks.allows(tier, floor, || {
+                    samples[i] += 1;
+                    None
+                }, || None));
+            }
+        }
+        assert_eq!(samples, [2, 2]);
+    }
+
+    #[test]
+    fn preload_ram_floor_stops_only_the_affected_group() {
+        let checks = PreloadChecks::new();
+        let allow = |tier, free| {
+            let floor = preload_floor_for(PreloadNoDepthMode::All, tier).unwrap();
+            checks.allows(tier, floor, || Some((free, free)), || None)
+        };
+        assert!(allow(TIER_DRAWN, 3 << 30));
+        assert!(!allow(TIER_NO_DEPTH_SHADOW, 3 << 30));
+        assert!(!allow(TIER_NO_DEPTH_OTHER, 8 << 30));
+        assert!(allow(TIER_DRAWN, 3 << 30));
+    }
+
+    #[test]
+    fn preload_card_stop_applies_to_both_groups() {
+        let checks = PreloadChecks::new();
+        assert!(!checks.allows(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, || None, || Some((100, 61))));
+        assert!(!checks.allows(TIER_NO_DEPTH_SHADOW, PRELOAD_UNSEEN_FLOOR_BYTES, || None, || None));
+    }
+
+    #[test]
+    fn preloads_stop_at_six_tenths_of_the_card_budget() {
+        // An 8 GB card's budget, as the system gives it.
+        let budget = 71 * GIB / 10;
+        let ceiling = budget / 10 * PRELOAD_CARD_TENTHS;
+        assert!(card_allows_preload(Some((budget, 2 * GIB))));
+        assert!(card_allows_preload(Some((budget, ceiling))));
+        assert!(!card_allows_preload(Some((budget, ceiling + 1))));
+        assert!(!card_allows_preload(Some((budget, budget))));
+        // The world's copies keep a fifth of the budget under their own cap.
+        assert_eq!(budget / 10 * 8 - ceiling, budget / 10 * 2);
+        assert!(card_allows_preload(None), "no figures: the RAM floors alone decide");
     }
 }

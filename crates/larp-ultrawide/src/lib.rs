@@ -1,11 +1,12 @@
-//! Ultrawide and any-resolution support, built into KIttycar.
+//! Ultrawide and any-resolution support, built into VODKA.
 //!
-//! This is VI-Ultrawide v0.1.9 by outcome (<https://github.com/outcome/VI-Ultrawide>,
-//! commit 2368fc4), vendored as a library instead of a drop-in `dxgi.dll`:
-//! `options`, `patches`, `tiles` and `window` are its code, unchanged apart
-//! from where `uw-options.ini` lives ([`sys::dll_dir`] now returns the folder
-//! given to [`start`]) and the patcher skipping `kittycar.exe`'s own image, and [`start_hosted`] taking KIttycar's Ultrawide toggle and Resolution option. Its `dxgi.dll` proxy, Wine check and test pad are left
-//! out. Thanks to outcome for the mod.
+//! This is VI-Ultrawide v0.1.11 by outcome (<https://github.com/outcome/VI-Ultrawide>,
+//! commit b97f616), ported as a library instead of a drop-in `dxgi.dll`.
+//! VODKA supplies the options folder ([`sys::dll_dir`] returns the folder
+//! given to [`start`]), owns hosted memory capacities, and skips its own image
+//! in the patcher; [`start_hosted`] also takes VODKA's Ultrawide toggle and
+//! Resolution option. The upstream `dxgi.dll` proxy, Wine check and test pad
+//! are left out. Thanks to outcome for the mod.
 //!
 //! [`start`] reads (or creates) `uw-options.ini` in the given folder and
 //! starts the in-memory patcher, which waits for the title image to be mapped.
@@ -31,7 +32,7 @@ pub struct Started {
     pub res: Option<(u32, u32)>,
     /// True when any memory patch was asked for (and the patcher thread started).
     pub patching: bool,
-    /// KIttycar: the size the UI is laid out at for `res` (with the ini's hud_scale), which the Series S UI plane's
+    /// VODKA: the size the UI is laid out at for `res` (with the ini's hud_scale), which the Series S UI plane's
     /// target is sized to (see [`ui_size`]).
     pub ui: Option<(u32, u32)>,
     /// The options file.
@@ -46,14 +47,14 @@ pub fn start(dir: PathBuf, game_dir: Option<PathBuf>) -> Started {
     start_with(dir, game_dir, None)
 }
 
-/// [`start`], hosted by KIttycar (its change to the vendored code): the
+/// [`start`], hosted by VODKA (its change to the vendored code): the
 /// back-buffer block, the render-target heaps and the page pool are left to
-/// KIttycar, which sizes them from the output at sites it checks against the
+/// VODKA, which sizes them from the output at sites it checks against the
 /// stock bytes ([`options::Options::hosted`]); patched here first, those
 /// checks failed and the title broke on a block sized for another output.
-/// `ini` (KIttycar's Ultrawide toggle): `uw-options.ini` is read (or made) for
+/// `ini` (VODKA's Ultrawide toggle): `uw-options.ini` is read (or made) for
 /// the rest (fov, hud_scale, auto_res, ...); else only the resolution,
-/// aspect and UI patches are made. `res` (KIttycar's Resolution option asking
+/// aspect and UI patches are made. `res` (VODKA's Resolution option asking
 /// for a size the title does not list): that size, in place of the ini's
 /// res_x/res_y and auto_res.
 pub fn start_hosted(dir: PathBuf, game_dir: Option<PathBuf>, ini: bool, res: Option<(u32, u32)>) -> Started {
@@ -71,7 +72,7 @@ fn start_with(dir: PathBuf, game_dir: Option<PathBuf>, hosted: Option<(bool, Opt
     }
     patches::restore_exe();
     let o = match hosted {
-        Some((ini, res)) => options::hosted(ini.then(|| options::options_with(res.is_none())), res),
+        Some((ini, res)) => options::hosted(ini.then(|| options::options_for_hosted(res.is_none())), res),
         None => options::options(),
     };
     if o.disable_upscaling != options::DisableUpscaling::Off {
@@ -95,7 +96,7 @@ fn start_with(dir: PathBuf, game_dir: Option<PathBuf>, hosted: Option<(bool, Opt
     Started { res: o.res, patching, ui: patches::ui_size(&o), ini: dir.join("uw-options.ini") }
 }
 
-/// KIttycar: whether the patches [`start_hosted`] asked for are in the game, for
+/// VODKA: whether the patches [`start_hosted`] asked for are in the game, for
 /// sizing memory from them: true once every patch of its list is written
 /// (waiting while they are being written); otherwise false, and the
 /// patcher then writes none for the rest of the run (no late patch to a
@@ -107,8 +108,9 @@ pub fn settle() -> bool {
 
 /// The size the UI is laid out at for a `res` output with the default
 /// `hud_scale` (4K proportions: at least 3840x2160 in both directions, so
-/// 3840x2400 at 16:10), which the Series S UI plane's target is sized to:
-/// KIttycar's back-buffer budget for a [`start_hosted`] run makes room for it.
+/// 3840x2400 at 16:10, and 1% more where a size off 16:9 is that big already),
+/// which the Series S UI plane's target is sized to:
+/// VODKA's back-buffer budget for a [`start_hosted`] run makes room for it.
 pub fn ui_size(res: (u32, u32)) -> (u32, u32) {
     let o = options::Options {
         res: Some(res),

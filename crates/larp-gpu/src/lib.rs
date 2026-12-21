@@ -21,6 +21,7 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod heappass;
 mod askwhy;
 mod texheap;
 mod barriers;
@@ -36,6 +37,8 @@ mod hostmem;
 mod hudless;
 mod poolheap;
 mod ownedslab;
+mod copyheaps;
+mod memory_saver;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -58,13 +61,19 @@ pub mod dlss;
 pub mod dlssfg;
 pub mod framewarp;
 pub mod rr;
+pub mod rayregen;
 pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
+pub mod nr;
 pub mod xess;
 pub mod xefg;
+mod xepacing;
+mod xeunlock;
 mod fsrfg;
 mod fgcadence;
+mod fgspeed;
+mod fgpacing;
 pub mod capture;
 pub mod console;
 pub mod copyback;
@@ -85,7 +94,7 @@ mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
-mod frametimes;
+pub mod frametimes;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
@@ -110,6 +119,7 @@ pub mod reflex;
 pub mod streamline;
 pub mod regions;
 mod residency;
+mod residency_priority;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
@@ -146,6 +156,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use draw::world_drawn_for;
 pub use host::{
     alt_enter, ask_display_mode, display_mode_status, on_background_thread, on_every_report,
     on_failure, on_frame_thread, set_frame_threads,

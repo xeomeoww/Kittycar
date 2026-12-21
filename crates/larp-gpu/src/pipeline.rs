@@ -159,27 +159,33 @@ pub(crate) fn shed_dxil() {
 }
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
+    shared_shader(stage, blake3::hash(bytes), std::borrow::Cow::Borrowed(bytes))
+}
+
+fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: std::borrow::Cow<'_, [u8]>) -> Arc<Shader> {
+    use std::collections::hash_map::Entry;
+
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
+    match shaders.get_or_insert_with(HashMap::new).entry(*full.as_bytes()) {
+        Entry::Occupied(entry) => Arc::clone(entry.get()),
+        Entry::Vacant(entry) => {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader {
+            let shader = Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
-                container: bytes.to_vec(),
+                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
+                shadow: crate::cullfirst::shadow_container(&bytes),
+                container: bytes.into_owned(),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
-                shadow: crate::cullfirst::shadow_container(bytes),
-            })
-        })
-        .clone()
+            });
+            entry.insert(Arc::clone(&shader));
+            shader
+        }
+    }
 }
 
 /// A translated shader and the console resources its code reads.
@@ -1154,6 +1160,12 @@ pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
 mod manifest;
+mod offline;
+
+pub use offline::{
+    OfflineReplay, ReplayReport, check_cache_available, check_recorded_list,
+    check_shader_cache_available, ensure_offline, offline_cache_lease,
+};
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1204,10 +1216,68 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
-/// Whether the title is kept at its menu while its pipelines are made
-/// (`make::holding_input`).
+// Set once, before title code starts, only for builds with a verified loading
+// barrier. An unknown build or a failed hook retains the original menu hold.
+static PHASE_WAIT_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LARP_MENU_INPUT_HOLD=1` keeps the original menu hold even with a
+/// working loading barrier. Read once; runtime-only (`manifest::RUNTIME_ONLY`).
+fn menu_input_hold_forced() -> bool {
+    static FORCED: OnceLock<bool> = OnceLock::new();
+    *FORCED.get_or_init(|| hold_requested(std::env::var("LARP_MENU_INPUT_HOLD").ok().as_deref()))
+}
+
+fn hold_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Records that the render-phase loading barrier is in place, so the menu
+/// no longer has to be held. Returns whether menu input is now allowed
+/// during startup (false with `LARP_MENU_INPUT_HOLD`).
+pub fn render_phase_wait_installed() -> bool {
+    if menu_input_hold_forced() {
+        return false;
+    }
+    PHASE_WAIT_INSTALLED.store(true, std::sync::atomic::Ordering::Release);
+    true
+}
+
+fn gate_menu_input(startup: bool, phase_wait_installed: bool) -> bool {
+    startup && !phase_wait_installed
+}
+
+/// All keyboard, controller and mouse paths consult the same gate. Background
+/// compilation still uses its full startup worker pool until the queue drains.
 pub fn holding_input() -> bool {
-    make::holding_input()
+    gate_menu_input(make::startup_active(), PHASE_WAIT_INSTALLED.load(std::sync::atomic::Ordering::Acquire))
+}
+
+pub(crate) fn startup_active() -> bool {
+    make::startup_active()
+}
+
+#[cfg(test)]
+mod menu_input_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_working_render_phase_barrier_allows_input_during_startup() {
+        assert!(gate_menu_input(true, false));
+        assert!(!gate_menu_input(true, true));
+        for installed in [false, true] {
+            assert!(!gate_menu_input(false, installed));
+        }
+    }
+
+    #[test]
+    fn the_menu_input_hold_opt_out_reads_common_truthy_values() {
+        for on in ["1", "on", "TRUE", " yes "] {
+            assert!(hold_requested(Some(on)), "{on}");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no")] {
+            assert!(!hold_requested(off), "{off:?}");
+        }
+    }
 }
 
 /// Holds the calling title thread until every queued pipeline is made
@@ -1240,6 +1310,7 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    crate::shader_cache::flush();
     blobs::end();
     blobs::save_created();
 }
@@ -1317,7 +1388,7 @@ mod shed_tests {
     use super::*;
     // Ported from DarlingLucia 03ad2d8 (LARP_SHED_DXIL).
     fn host_shader(dxil: Vec<u8>) -> larp_shader::emit::HostShader {
-        larp_shader::emit::HostShader { stage: larp_shader::HwStage::Ps, dxil, user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0, lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new() }
+        larp_shader::emit::HostShader { stage: larp_shader::HwStage::Ps, dxil, user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0, lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new(), promoted_cbvs: Vec::new(), promoted_srvs: Vec::new(), promoted_table_srvs: Vec::new(), promoted_bundle: 0, promoted_samplers: Vec::new(), promoted_table_uavs: Vec::new(), raw_uav_shift_base: 0, packed_shifts: false }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
         let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };

@@ -43,23 +43,45 @@ pub fn zip_logs(base: &Path, root: &Path, config: &Config) -> Result<PathBuf> {
         .context("The Desktop folder could not be located")?;
 
     let mut specs = format!(
-        "kittycar launcher {} (build {})\n",
+        "vodka-rdna launcher {} (build {})\n",
         env!("CARGO_PKG_VERSION"),
-        env!("KITTYCAR_BUILD_ID")
+        env!("VODKA_BUILD_ID")
     );
-    for line in probe.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("desktop=")) {
+    for line in probe
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("desktop="))
+    {
         if let Some((key, value)) = line.split_once('=') {
             specs.push_str(&format!("{key}: {value}\n"));
         }
     }
     let exe = &config.paths.larp_exe;
-    specs.push_str(&format!("kittycar.exe: {}\n", exe.display()));
+    specs.push_str(&format!("vodka.exe: {}\n", exe.display()));
+    specs.push_str(&format!(
+        "game program: {} (Zen 5 CPU: {}, optimized build: {})\n",
+        crate::cpu::game_exe(exe, config.launch.cpu_optimized).display(),
+        crate::cpu::runs_zen5(),
+        config.launch.cpu_optimized
+    ));
+    specs.push_str(&format!(
+        "diagnostic_mode: {}\n",
+        config.launch.diagnostic_mode
+    ));
 
     let logs = base.join("logs");
     let data = crate::config::data_dir(&config.paths.data_dir).ok();
     let title = data.as_ref().map(|dir| dir.join("7952987A"));
-    let mut files: Vec<(&str, PathBuf)> = vec![("launcher.log", logs.join("launcher.log"))];
-    let boot_dirs = [Some(logs.clone()), Some(root.to_owned()), title.clone(), data.clone()];
+    let mut files: Vec<(&str, PathBuf)> = vec![
+        ("launcher.log", logs.join("launcher.log")),
+        ("launcher-config.json", base.join("launcher-config.json")),
+    ];
+    let boot_dirs = [
+        Some(logs.clone()),
+        Some(root.to_owned()),
+        title.clone(),
+        data.clone(),
+    ];
     if let Some(boot) = newest_boot_err(boot_dirs.iter().flatten()) {
         files.push(("boot.err", boot));
     }
@@ -69,13 +91,15 @@ pub fn zip_logs(base: &Path, root: &Path, config: &Config) -> Result<PathBuf> {
     if let Some(data) = &data {
         files.push(("settings.ini", settings::path(data)));
     }
+    let newest_dmp = newest_file_matching(boot_dirs.iter().flatten(), "crash-", ".dmp");
 
     let user = std::env::var("USERNAME").unwrap_or_default();
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let target = desktop.join(format!("kittycar-logs-{stamp}.zip"));
-    let mut zip = ZipWriter::new(fs::File::create(&target).context("Creating the zip on the Desktop")?);
+    let target = desktop.join(format!("vodka-rdna-logs-{stamp}.zip"));
+    let mut zip =
+        ZipWriter::new(fs::File::create(&target).context("Creating the zip on the Desktop")?);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut included = Vec::new();
     for (name, path) in files {
@@ -84,12 +108,26 @@ pub fn zip_logs(base: &Path, root: &Path, config: &Config) -> Result<PathBuf> {
         };
         // The newest boot-*.err keeps its own name.
         let name = if name == "boot.err" {
-            path.file_name().map_or(name.to_owned(), |n| n.to_string_lossy().into_owned())
+            path.file_name()
+                .map_or(name.to_owned(), |n| n.to_string_lossy().into_owned())
         } else {
             name.to_owned()
         };
         zip.start_file(name.as_str(), options)?;
         zip.write_all(redact(&text, &user).as_bytes())?;
+        included.push(name);
+    }
+    if let Some(dmp_path) = newest_dmp
+        && let Ok(meta) = fs::metadata(&dmp_path)
+        && meta.len() <= 32 << 20
+        && let Ok(bytes) = fs::read(&dmp_path)
+    {
+        let name = dmp_path.file_name().map_or_else(
+            || "crash.dmp".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        zip.start_file(name.as_str(), options)?;
+        zip.write_all(&bytes)?;
         included.push(name);
     }
     specs.push_str(&format!("included: {}\n", included.join(", ")));
@@ -100,12 +138,20 @@ pub fn zip_logs(base: &Path, root: &Path, config: &Config) -> Result<PathBuf> {
 }
 
 fn newest_boot_err<'a>(dirs: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
+    newest_file_matching(dirs, "boot-", ".err")
+}
+
+fn newest_file_matching<'a>(
+    dirs: impl Iterator<Item = &'a PathBuf>,
+    prefix: &str,
+    suffix: &str,
+) -> Option<PathBuf> {
     dirs.filter_map(|dir| fs::read_dir(dir).ok())
         .flatten()
         .flatten()
         .filter(|entry| {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            name.starts_with("boot-") && name.ends_with(".err")
+            name.starts_with(prefix) && name.ends_with(suffix)
         })
         .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
         .max_by_key(|(modified, _)| *modified)
@@ -140,7 +186,11 @@ fn redact(text: &str, user: &str) -> String {
     while at < text.len() {
         let hit = needles
             .iter()
-            .filter_map(|needle| lower[at..].find(needle.as_str()).map(|i| (at + i, needle.len())))
+            .filter_map(|needle| {
+                lower[at..]
+                    .find(needle.as_str())
+                    .map(|i| (at + i, needle.len()))
+            })
             .min();
         let Some((start, len)) = hit else {
             break;

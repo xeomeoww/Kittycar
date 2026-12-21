@@ -39,7 +39,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_VIEWPORT, ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
@@ -53,12 +55,39 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
 
+/// `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_RESET_INDICATORS` and
+/// `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW`.
+const DEBUG_RESETS: u32 = 1 << 1;
+const DEBUG_VIEW: u32 = 1 << 2;
+
+/// The runtime's own debug drawing, asked for by `LARP_FSR_FG_DEBUG`: `1`
+/// (or `view`) the debug view in place of the generated picture (its
+/// inputs: the motion vectors, the optical flow, the disocclusion), `resets`
+/// the marks of a reset only. For finding whether the inputs are wrong where
+/// the generated frames are.
+fn debug_flags() -> u32 {
+    static FLAGS: OnceLock<u32> = OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let asked = std::env::var("LARP_FSR_FG_DEBUG").unwrap_or_default().trim().to_ascii_lowercase();
+        let flags = match asked.as_str() {
+            "1" | "on" | "true" | "view" => DEBUG_VIEW | DEBUG_RESETS,
+            "resets" => DEBUG_RESETS,
+            _ => 0,
+        };
+        if flags != 0 {
+            tracing::info!(flags = format_args!("{flags:#x}"), "FSR frame generation: the runtime's debug drawing on (LARP_FSR_FG_DEBUG)");
+        }
+        flags
+    })
+}
+
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
 /// (4.0.2).
 const HEADERS_VERSION: u32 = (4 << 22) | 2;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
+const TRANSFER_PQ: u32 = 1;
 const TRANSFER_SCRGB: u32 = 2;
 
 /// `ffxCreateContextDescFrameGeneration`.
@@ -215,11 +244,27 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
     flags
 }
 
-/// The swap chain's colour space is left at DXGI's default, which for a
-/// half-float picture is linear scRGB: the one picture format of ours that
-/// is high dynamic range.
+/// Whether the picture is high dynamic range: a half-float one (DXGI's
+/// default colour space for it, linear scRGB), or a 10-bit one while the
+/// swap chain presents HDR10 (PQ, BT.2020: `crate::hdr`).
 fn hdr(picture: DXGI_FORMAT) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
+        || (picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active())
+}
+
+/// The picture's transfer function and luminance range for FSR's frame
+/// generation. Before, an HDR10 picture was handed over as sRGB.
+fn transfer_and_luminance(picture: DXGI_FORMAT) -> (u32, [f32; 2]) {
+    if picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active() {
+        // PQ encodes 0 to 10,000 nits.
+        (TRANSFER_PQ, [0.0, 10000.0])
+    } else if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values as
+        // they are in the runtime's linear colour.
+        (TRANSFER_SCRGB, [0.0, 80.0])
+    } else {
+        (TRANSFER_SRGB, [0.0, 0.0])
+    }
 }
 
 /// The FSR input size and scene rectangle. With AMD's proxy the input is the
@@ -266,6 +311,18 @@ mod tests {
             ([3840, 2160], [492, 0, 2857, 2160])
         );
     }
+
+    #[test]
+    fn only_a_run_wide_off_keeps_amds_swap_chain_out() {
+        assert!(generation_fixed_off(Some("off")));
+        assert!(generation_fixed_off(Some(" OFF ")));
+        assert!(generation_fixed_off(Some("0")));
+        // Unset: the menu decides, and may turn it on later.
+        assert!(!generation_fixed_off(None));
+        for on in ["2x", "1", "2", "3", "4", ""] {
+            assert!(!generation_fixed_off(Some(on)), "{on}");
+        }
+    }
 }
 
 /// `ffxCreateContextDescFrameGenerationSwapChainWrapDX12`.
@@ -293,7 +350,8 @@ struct WaitForPresents {
 const SWAP_CHAIN_VERSION: u32 = 4 << 22;
 
 /// AMD's swap chain was asked for (`LARP_FSR_FG_PROXY`: `1`/`on` on, `0`/`off` off;
-/// unset: on for AMD hosts so FSR FG presents and paces through AMD's native proxy).
+/// unset: on for AMD hosts so FSR FG presents and paces through AMD's native proxy, unless
+/// frame generation is off for the whole run, [`generation_fixed_off`]).
 pub(crate) fn proxy_asked() -> bool {
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_FSR_FG_PROXY").ok().as_deref().map(str::trim) {
@@ -301,7 +359,22 @@ pub(crate) fn proxy_asked() -> bool {
         Some("0" | "off" | "false") => Some(false),
         _ => None,
     });
-    asked.unwrap_or_else(larp_shader::emit::host_is_amd)
+    // Read once like LARP_FSR_FG_PROXY: the variable is fixed for the run.
+    static FIXED_OFF: OnceLock<bool> = OnceLock::new();
+    let fixed_off = || {
+        *FIXED_OFF.get_or_init(|| {
+            generation_fixed_off(std::env::var("LARP_FRAME_GENERATION").ok().as_deref())
+        })
+    };
+    asked.unwrap_or_else(|| !fixed_off() && larp_shader::emit::host_is_amd())
+}
+
+/// `LARP_FRAME_GENERATION` (`var`) fixes frame generation off for the run (the launcher's safe
+/// start sets `off`): the settings menu cannot turn it on, so AMD's swap chain would only stand
+/// between the title and the screen with nothing to generate (#162). Any other value, or none,
+/// leaves it to the menu, which may turn it on later.
+fn generation_fixed_off(var: Option<&str>) -> bool {
+    var.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
 /// The context of AMD's swap chain, once [`wrap`] made it (0: none). Kept
@@ -555,7 +628,7 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     unsafe { list.CopyResource(output, current) };
     let mut last = D3D12_RESOURCE_STATE_COPY_DEST;
     if let Some(interface) = interface.as_deref()
-        && !interface.planes.is_empty()
+        && (!interface.planes.is_empty() || interface.panels.is_some())
         && let Some(views) = views(host)
     {
         to(output, last, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -568,11 +641,10 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
         for (plane, viewed) in &interface.planes {
             crate::planes::record_to(host, list, target, interface.size, interface.format, plane, *viewed, true, interface.viewport);
         }
-    }
-    if let Some(panels) = interface.as_deref().and_then(|ui| ui.panels.as_ref()) {
-        to(output, last, D3D12_RESOURCE_STATE_COPY_DEST);
-        last = D3D12_RESOURCE_STATE_COPY_DEST;
-        panels.record(list, output);
+        // The layer's panels blend over the planes (`crate::overlay`).
+        if let Some(panels) = &interface.panels {
+            panels.record(host, list, target);
+        }
     }
     to(output, last, output_state);
     to(current, D3D12_RESOURCE_STATE_COPY_SOURCE, current_state);
@@ -738,7 +810,7 @@ impl Context {
         // the context goes onto it, with the callback that records the
         // generation, and only the configuration and preparation are ours.
         let onto = proxy();
-        let own_flags = if onto { 0 } else { NO_SWAP_CHAIN };
+        let own_flags = if onto { 0 } else { NO_SWAP_CHAIN } | debug_flags();
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
@@ -798,7 +870,7 @@ impl Context {
         let output = f.output.ok_or("no output texture")?;
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(output, ffx::STATE_UNORDERED_ACCESS);
-        let hdr = hdr(f.format);
+        let (transfer, luminance) = transfer_and_luminance(f.format);
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -806,10 +878,8 @@ impl Context {
             outputs,
             count: 1,
             reset: f.reset,
-            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
-            // as they are in the runtime's linear colour.
-            transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
+            transfer,
+            luminance,
             rect: f.rect,
             frame,
         };

@@ -108,7 +108,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match figures {
-        Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
+        Some(f) if f.budget > 12 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
             BLOCK_STREAMING
         }
         Some(_) => BLOCK_COMPACT,
@@ -189,6 +189,7 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(allocator.block);
+    let made_t0 = std::time::Instant::now();
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -204,6 +205,8 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    crate::host::note_hitch_us(crate::host::HITCH_TEX_MAKE, made_t0.elapsed().as_micros() as u64);
+    crate::host::note_hitch_us(crate::host::HITCH_TEX_COUNT, 1);
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -304,15 +307,21 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 
 /// Whether the pools' heaps hold enough free space for their textures to be
 /// moved together ([`sparse`], `crate::mips` `compact`): `heaps` bytes of
-/// heaps, `taken` of them in pieces. Past [`COMPACT_SLACK_BLOCKS`] heaps'
-/// worth and a quarter of the heaps, the free space is stranded in heaps
-/// that hold a few textures each. With the card past its target
-/// (`card_over`), the quarter is not waited for: the streaming pressure
-/// thins textures then.
+/// heaps, `taken` of them in pieces. Normally wait for three blocks of
+/// slack and a quarter of the pool. Past the target the two busiest pools
+/// use at most half of the 128 MiB streaming block, so count three 64 MiB
+/// blocks instead. Keep at least one top block for explicit larger sizes.
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
     let free = heaps.saturating_sub(taken);
-    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && (card_over || free * 4 >= heaps)
+    if block == 0 {
+        return false;
+    }
+    if card_over {
+        let slack = (block.min(BLOCK) * COMPACT_SLACK_BLOCKS).max(block);
+        return free >= slack;
+    }
+    free >= block * COMPACT_SLACK_BLOCKS && free >= heaps.div_ceil(4)
 }
 
 /// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
@@ -414,6 +423,42 @@ mod tests {
         assert!(!super::compaction_wanted(10 * B, 0, 0, true));
     }
 
+    #[test]
+    fn automatic_streaming_block_stays_eligible_when_headroom_disappears() {
+        // On <= 12 GiB cards the allocator picks the 32 MiB compact block to
+        // reduce stranded slab slack; cards > 12 GiB still pick 128 MiB.
+        let budget_12g = 10939 << 20;
+        let startup_12g = crate::cardmem::Figures { budget: budget_12g, system: budget_12g, used: 2 << 30 };
+        assert_eq!(select_block_size(None, Some(startup_12g)), BLOCK_COMPACT);
+
+        let budget_16g = 15000 << 20;
+        let startup_16g = crate::cardmem::Figures { budget: budget_16g, system: budget_16g, used: 2 << 30 };
+        let block = select_block_size(None, Some(startup_16g));
+        assert_eq!(block, 128 << 20);
+        let (heaps, taken) = (1824 << 20, 1516 << 20);
+        assert!(heaps - taken < 3 * block);
+        assert!(compaction_wanted(heaps, taken, block, true));
+        assert!(!compaction_wanted(heaps, taken, block, false));
+        for small in [32_u64 << 20, 64 << 20] {
+            let boundary = heaps - 3 * small;
+            assert!(compaction_wanted(heaps, boundary, small, true));
+            assert!(!compaction_wanted(heaps, boundary + 1, small, true));
+        }
+    }
+
+    #[test]
+    fn large_streaming_blocks_can_compact_under_pressure_before_three_blocks_are_free() {
+        let heaps = 1664 << 20;
+        let taken = 1292 << 20;
+        assert!(compaction_wanted(heaps, taken, BLOCK_STREAMING, true));
+        assert!(!compaction_wanted(heaps, taken, BLOCK_STREAMING, false));
+        let boundary = heaps - (192 << 20);
+        assert!(compaction_wanted(heaps, boundary, BLOCK_STREAMING, true));
+        assert!(!compaction_wanted(heaps, boundary + 1, BLOCK_STREAMING, true));
+        assert!(!compaction_wanted(heaps, boundary, 256 << 20, true));
+        assert!(!compaction_wanted(heaps, heaps + 1, BLOCK_STREAMING, true));
+    }
+
     unsafe extern "C" {
         fn larp_d3d12ma_fail_growths(count: i32);
     }
@@ -495,11 +540,13 @@ mod tests {
     fn streaming_blocks_require_budget_and_headroom() {
         let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 8 << 30 });
         let small = card(5 << 30, 0);
-        let roomy = card(7 << 30, 1 << 30);
+        let mid_12g = card(11 << 30, 1 << 30);
+        let roomy = card(15 << 30, 1 << 30);
         assert_eq!(select_block_size(None, None), BLOCK);
         assert_eq!(select_block_size(None, small), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, mid_12g), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, roomy), BLOCK_STREAMING);
-        assert_eq!(select_block_size(None, card(7 << 30, 3 << 30)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(15 << 30, 12 << 30)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(6 << 30, 8 << 30)), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);

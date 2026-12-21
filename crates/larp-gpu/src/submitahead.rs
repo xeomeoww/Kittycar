@@ -5,7 +5,7 @@
 //! detached.
 //!
 //! Ported from LarpCity PR #5706 (`LARP_SUBMIT_AHEAD`, GPL-3.0-or-later) and
-//! adapted to KIttycar's queue (`VecDeque<Held>`, `WAITING_LEN` mirror,
+//! adapted to VODKA's queue (`VecDeque<Held>`, `WAITING_LEN` mirror,
 //! `Releaser::Queue` pass accounting).
 //!
 //! What runs where:
@@ -101,6 +101,11 @@ static DONE: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     /// True on the `larp-submit-ahead` worker thread.
     static WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the caller runs on the `larp-submit-ahead` worker thread.
+pub(crate) fn on_worker() -> bool {
+    WORKER.get()
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Line> {

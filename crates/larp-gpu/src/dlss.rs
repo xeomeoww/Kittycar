@@ -290,6 +290,13 @@ pub(crate) fn render_ratio() -> Option<f32> {
     (ratio.is_finite() && ratio > 0.0).then_some(ratio)
 }
 
+/// The last dispatch's render width and height and its output's, while
+/// DLSS or FSR answers the title's upscaler (the performance panel).
+pub(crate) fn dispatch_sizes() -> Option<[u32; 4]> {
+    let sizes = SIZES.each_ref().map(|v| v.load(Relaxed));
+    (on() && sizes.iter().all(|&v| v != 0)).then_some(sizes)
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
@@ -1598,6 +1605,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if let Some(xess) = &ctx.xess {
         let mut code = FFX_ERROR;
         let mut ran = false;
+        // The state the title states of a resource, after its description.
+        let stated = |offset: usize| {
+            crate::fsr::legacy_state(read(desc, offset + std::mem::offset_of!(crate::ffx::Resource, state)))
+        };
         crate::list::with_state(title_list, |list, state| {
             ran = true;
             let asked = crate::xess::Dispatch {
@@ -1605,7 +1616,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 depth,
                 vectors,
                 exposure,
+                exposure_state: stated(0xA8),
+                reactive,
                 output: out,
+                output_state: stated(0x138),
                 jitter,
                 vectors_scale: scale,
                 render,

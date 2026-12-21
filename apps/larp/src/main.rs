@@ -6,12 +6,16 @@
 mod agility;
 mod census;
 mod copyback;
+mod guarded;
+mod hair;
 mod heap_events;
 mod hooks;
 mod inspect;
 mod mips;
 mod mods;
 mod pieces;
+mod rain;
+mod record_room;
 mod run;
 mod shader;
 mod subrender;
@@ -70,15 +74,15 @@ fn tune_allocator() {
 }
 
 /// The build's identity (`build.rs` `build_id`), kept in the executable as
-/// `KITTYCAR-BUILD-ID:<id>;` for the release script to check and logged at start.
+/// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.
 #[used]
-static BUILD_ID: &str = concat!("KITTYCAR-BUILD-ID:", env!("KITTYCAR_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
 #[derive(Parser)]
 #[command(
-    name = "kittycar",
+    name = "vodka",
     version,
-    about = "Kittycar by xeo — Run an Xbox Series title natively on Windows"
+    about = "VODKA — Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -150,7 +154,7 @@ enum Command {
     /// using the exact same host device limits and cache key as `larp run`.
     PrepareShaders {
         paths: Vec<PathBuf>,
-        /// Also warm host D3D12 pipelines for each translated shader.
+        /// Also replay recorded game pipelines into the host D3D12 cache.
         #[arg(long)]
         pipelines: bool,
         /// Worker threads (default: every logical core; with --pipelines
@@ -214,8 +218,12 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    larp_loader::report_crashes();
+    if let Some(crash_log) = std::env::var_os("LARP_CRASH_LOG").filter(|v| !v.is_empty()) {
+        larp_loader::log_crashes_to(PathBuf::from(crash_log));
+    }
     // Logs the whole marker so link-time optimisation cannot drop its text.
-    tracing::info!(build = std::hint::black_box(BUILD_ID), "kittycar build");
+    tracing::info!(build = std::hint::black_box(BUILD_ID), "vodka build");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -265,8 +273,12 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // Mods load before the title is mapped and started, as LarpCity's do.
+            // Reserve a low-4GiB VA guard before mods, D3D12, drivers, or
+            // shader caches can fragment the 32-bit address space needed by
+            // the title's `ADDRESS_32BIT` graphics pools.
             if execute {
+                larp_hle::modules::xmem::reserve_low_4gb();
+                // Mods load before the title is mapped and started, as LarpCity's do.
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }

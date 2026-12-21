@@ -12,7 +12,7 @@
 //! So the title's 27 static samplers ([`TITLE`]) are made right after the
 //! device, in the table's order, and kept ([`prime`]). The places are part of
 //! a blob's name ([`places`]): blobs written before this are not read.
-//! Only KIttycar's own blob names change: the serialized root signatures stay
+//! Only VODKA's own blob names change: the serialized root signatures stay
 //! byte for byte the same, so the driver's own shader cache still serves
 //! what it holds, and pipelines without static samplers, AMD, Intel and Wine
 //! are as before.
@@ -171,6 +171,10 @@ thread_local! {
 /// not pass the pipeline over for it (`super::manifest`).
 pub(crate) fn take_run_own() -> bool {
     RUN_OWN.replace(false)
+}
+
+pub(super) fn run_own() -> bool {
+    RUN_OWN.get()
 }
 
 /// What [`places`] puts in this run's names, for the identity of the

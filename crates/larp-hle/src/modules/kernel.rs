@@ -338,9 +338,10 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 
 /// See [`exit`]; only the current process is logged.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
-    if process as isize == -1 {
+    if process as isize == -1 || host::is_current_process(process) {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
+        super::xgamesave::drain_on_exit();
     }
     host::terminate_process(process, code)
 }
@@ -524,7 +525,7 @@ fn write_locale_wide(locale: &str, out: *mut u16, cap: i32) -> i32 {
 }
 
 /// `int GetUserDefaultLocaleName(LPWSTR lpLocaleName, int cchLocaleName)`:
-/// GTA VI calls this at startup (followed by `LocaleNameToLCID`) to choose its
+/// The game calls this at startup (followed by `LocaleNameToLCID`) to choose its
 /// in-game text/subtitle language. Overrides with `LARP_GAME_LANGUAGE` when set.
 pub extern "system" fn GetUserDefaultLocaleName(out: *mut u16, cap: i32) -> i32 {
     if let Some(locale) = game_language_override() {
@@ -673,6 +674,12 @@ mod host {
     pub(super) fn abort() -> ! {
         // SAFETY: see above.
         unsafe { crt_abort() }
+    }
+
+    pub(super) fn is_current_process(process: *mut c_void) -> bool {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetProcessId};
+        // SAFETY: Windows validates the handle and returns zero on failure.
+        unsafe { GetProcessId(process) == GetCurrentProcessId() }
     }
 
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {

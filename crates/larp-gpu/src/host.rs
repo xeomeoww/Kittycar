@@ -24,6 +24,7 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
+pub(crate) mod mip_early;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -620,20 +621,44 @@ pub(crate) fn available_commit_headroom() -> Option<u64> {
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
 /// shadows), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.
+/// With the memory saver on (`crate::memory_saver`: 24 GiB of RAM or less)
+/// the normal and moderate timeouts are shorter.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
+    ram_idle_ms_for(avail_phys, crate::memory_saver::enabled())
+}
+
+fn ram_idle_ms_for(avail_phys: Option<u64>, saver: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
+    let (normal_ms, moderate_ms) = if saver { (5_000, 3_000) } else { (10_000, 5_000) };
     const HIGH_MS: u64 = 2_000;
     let Some(avail) = avail_phys else {
-        return NORMAL_MS;
+        return normal_ms;
     };
     if avail < 2 * GIB {
         HIGH_MS
     } else if avail < 4 * GIB {
-        MODERATE_MS
+        moderate_ms
     } else {
-        NORMAL_MS
+        normal_ms
+    }
+}
+
+#[cfg(test)]
+mod ram_idle_tests {
+    use super::ram_idle_ms_for;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn the_memory_saver_shortens_the_normal_and_moderate_timeouts() {
+        assert_eq!(ram_idle_ms_for(Some(8 * GIB), false), 10_000);
+        assert_eq!(ram_idle_ms_for(Some(3 * GIB), false), 5_000);
+        assert_eq!(ram_idle_ms_for(Some(GIB), false), 2_000);
+        assert_eq!(ram_idle_ms_for(None, false), 10_000);
+        assert_eq!(ram_idle_ms_for(Some(8 * GIB), true), 5_000);
+        assert_eq!(ram_idle_ms_for(Some(3 * GIB), true), 3_000);
+        assert_eq!(ram_idle_ms_for(Some(GIB), true), 2_000);
+        assert_eq!(ram_idle_ms_for(None, true), 5_000);
     }
 }
 
@@ -1629,7 +1654,11 @@ pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+/// Microseconds spent placing host textures in heaps (`texheap::texture`).
+pub(crate) const HITCH_TEX_MAKE: usize = 10;
+/// Host textures placed in heaps this frame (a count, not microseconds).
+pub(crate) const HITCH_TEX_COUNT: usize = 11;
+static HITCH_US: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -1665,15 +1694,98 @@ pub(crate) fn frame_thread() {
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
-    let mut text = what.to_string();
-    let mut removed = false;
-    if let Some(host) = host() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            removed = true;
-            text.push_str(&format!("; device removed: {e}"));
-            log_removal_context();
+    // No submission is pinned here; DRED can still name its own lists.
+    fail_after(what.to_string(), &[])
+}
+
+/// [`fail`] for a submission of `runs` the card was given: on a removed
+/// device, DRED's account of them and their notes follow `text`.
+fn fail_after(text: String, runs: &[&HostList]) -> ! {
+    // Never start or wait for the device's creation from a failure.
+    let Some(host) = HOST.get().and_then(|h| h.as_ref()) else {
+        report_failure(None, text, false)
+    };
+    // SAFETY: a plain query.
+    let Err(reason) = (unsafe { host.device.GetDeviceRemovedReason() }) else {
+        report_failure(Some(host), text, false)
+    };
+    // Keep the device reason visible even after long command dumps or
+    // secondary allocation errors on the suspended device.
+    tracing::error!(reason = %reason, "D3D12 device removal reason");
+    static DRED: DredGate = DredGate::new();
+    DRED.report(DRED_WAIT, || host.removal_data(runs), |data| {
+        let text = removal_text(text, &data, &last_notes(runs), &reason.to_string());
+        log_removal_context();
+        report_failure(Some(host), text, true)
+    })
+}
+
+/// One process-wide host, and only one thread walks DRED. It keeps the
+/// gate through the failure report, which writes the crash log and ends
+/// the process without returning: another failing thread waits for that
+/// (bounded) instead of ending the process with the walk half done.
+/// Unwinding releases the others too.
+struct DredGate {
+    owner: AtomicU32,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+/// How long a second failing thread waits for the one that walks DRED.
+const DRED_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+impl DredGate {
+    const fn new() -> Self {
+        Self { owner: AtomicU32::new(0), finished: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn report<T>(
+        &self,
+        timeout: std::time::Duration,
+        collect: impl FnOnce() -> String,
+        finish: impl FnOnce(String) -> T,
+    ) -> T {
+        let thread = thread_id();
+        // Claimed with one atomic operation: no lock on the failure path.
+        let Err(owner) = self.owner.compare_exchange(0, thread, Ordering::Relaxed, Ordering::Relaxed) else {
+            struct Writer<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for Writer<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _writer = Writer(&self.finished);
+            let data = collect();
+            // Said before other diagnostics or waits for driver dumps.
+            tracing::error!("device removal: DRED{data}");
+            return finish(data);
+        };
+        // A failing thread may hold a lock the driver's query needs: never
+        // wait without end, nor on this thread's own report.
+        let start = std::time::Instant::now();
+        while !self.finished.load(Ordering::Acquire) {
+            if owner == thread {
+                return finish("; DRED already in progress on this thread".into());
+            }
+            if start.elapsed() >= timeout {
+                return finish("; timed out waiting for DRED on another thread".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        finish("; another thread handled DRED".into())
+    }
+}
+
+/// A removal's text: what failed, DRED, the lists' notes, then the reason,
+/// last before the debug layer's messages, for the launcher to find.
+fn removal_text(mut text: String, data: &str, notes: &str, reason: &str) -> String {
+    text.push_str(data);
+    text.push_str(notes);
+    text.push_str(&format!("; device removed: {reason}"));
+    text
+}
+
+fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
+    if let Some(host) = host {
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
@@ -1715,6 +1827,112 @@ fn vkd3d_reports_faults() -> Option<String> {
         .split([',', ';'])
         .any(|o| o == "fault" || o == "breadcrumbs" || o == "breadcrumbs_sync" || o == "breadcrumbs_trace")
         .then_some(config)
+}
+
+#[cfg(test)]
+mod dred_gate_tests {
+    use super::*;
+
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn launcher_removal_reason_follows_dred_and_notes_for_winner_and_loser() {
+        let gate = DredGate::new();
+        let report = |reason: &str, collect: fn() -> String| {
+            gate.report(DRED_WAIT, collect, |data| {
+                removal_text("signal failed".into(), &data, "; list 0 notes unavailable", reason)
+            })
+        };
+        let winner = report("Hung (0x887A0006)", || "; breadcrumbs".into());
+        assert_eq!(winner, "signal failed; breadcrumbs; list 0 notes unavailable; device removed: Hung (0x887A0006)");
+        let loser = report("Reset (0x887A0007)", || panic!("collected twice"));
+        assert_eq!(
+            loser,
+            "signal failed; another thread handled DRED; list 0 notes unavailable; device removed: Reset (0x887A0007)"
+        );
+    }
+
+    #[test]
+    fn dred_loser_waits_through_crash_log_write() {
+        let gate = DredGate::new();
+        let written = AtomicBool::new(false);
+        let (started, entering) = mpsc::sync_channel(0);
+        let (exit, exiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            gate.report(DRED_WAIT, || "; breadcrumbs".into(), |data| {
+                assert_eq!(data, "; breadcrumbs");
+                scope.spawn(|| {
+                    started.send(()).unwrap();
+                    gate.report(DRED_WAIT, || panic!("collected twice"), |note| {
+                        exit.send((written.load(Ordering::Relaxed), note)).unwrap();
+                    });
+                });
+                entering.recv().unwrap();
+                // The DRED walk is over, but the crash callback is still writing.
+                assert_eq!(exiting.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout));
+                written.store(true, Ordering::Relaxed);
+            });
+            let (logged, note) = exiting.recv_timeout(DRED_WAIT).unwrap();
+            assert!(logged);
+            assert!(note.contains("another thread"));
+        });
+    }
+
+    #[test]
+    fn dred_loser_can_exit_while_the_driver_is_stalled() {
+        let gate = DredGate::new();
+        let (exit, exiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            gate.report(
+                DRED_WAIT,
+                || {
+                    scope.spawn(|| {
+                        let timeout = Duration::from_millis(50);
+                        let start = Instant::now();
+                        gate.report(timeout, || panic!("collected twice"), |note| {
+                            assert!(start.elapsed() >= timeout);
+                            exit.send(note).unwrap();
+                        });
+                    });
+                    // Model a driver call waiting for a lock held by the loser.
+                    assert!(exiting.recv_timeout(Duration::from_secs(2)).unwrap().contains("timed out"));
+                    "; breadcrumbs".into()
+                },
+                |_| {},
+            );
+        });
+    }
+
+    #[test]
+    fn dred_recursive_report_never_waits_on_itself() {
+        let gate = DredGate::new();
+        gate.report(
+            DRED_WAIT,
+            || {
+                let start = Instant::now();
+                let note = gate.report(DRED_WAIT, || panic!("collected twice"), |note| note);
+                assert!(note.contains("this thread"));
+                assert!(start.elapsed() < DRED_WAIT);
+                "; breadcrumbs".into()
+            },
+            |_| {},
+        );
+    }
+
+    #[test]
+    fn dred_unwind_releases_other_reporters() {
+        let gate = DredGate::new();
+        let result = std::panic::catch_unwind(|| {
+            gate.report(DRED_WAIT, String::new, |_| panic!("crash logger failed"));
+        });
+        assert!(result.is_err());
+        std::thread::scope(|scope| {
+            let note = scope.spawn(|| gate.report(Duration::ZERO, || panic!("collected twice"), |note| note));
+            assert!(note.join().unwrap().contains("another thread"));
+        });
+    }
 }
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
@@ -1779,19 +1997,24 @@ fn create() -> windows::core::Result<Host> {
             if D3D12GetDebugInterface(&mut dred).is_ok()
                 && let Some(dred) = dred
             {
-                if dred_on() {
+                let breadcrumbs = dred_mode() != DredMode::PageFaults;
+                if breadcrumbs {
                     dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 }
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                tracing::info!(
-                    breadcrumbs = dred_on(),
-                    "D3D12 device-removed data on (LARP_D3D12_DRED{})",
-                    if !dred_on() { "=hw: page faults only" } else { "" }
-                );
+                tracing::info!(breadcrumbs, markers = dred_on(), "D3D12 device removal diagnostics enabled");
+            } else {
+                tracing::warn!("D3D12 device removal diagnostics requested but unavailable");
             }
         }
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        // The system's choice, which Windows keeps by the program's path;
+        // `LARP_GPU=high`: the card with the most memory, whatever that says
+        // (with no display on, Windows puts the processor's graphics first
+        // even where high performance is asked for).
+        let fastest = std::env::var("LARP_GPU").is_ok_and(|v| v.trim().eq_ignore_ascii_case("high"));
+        let adapter = if fastest { roomiest_card() } else { None };
+        D3D12CreateDevice(adapter.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Before any swap chain is made (skip Streamline if Intel XeSS FG is requested).
         if !crate::xefg::on() {
@@ -1875,6 +2098,10 @@ fn create() -> windows::core::Result<Host> {
                 .and_then(|a| a.GetDesc1().ok())
                 .is_some_and(|d| larp_shader::emit::rdna4_device(d.DeviceId));
         larp_shader::emit::set_host_rdna4(rdna4);
+        // Under Wine (vkd3d-proton) the programs listed for AMD's Windows driver keep every
+        // lane going on past their kills (`LARP_KILLS_GO_ON`).
+        let wine = on_wine();
+        larp_shader::emit::set_host_wine(wine);
         if amd && let Some(d) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
             crate::pipeline::set_glass_safe_device(d.DeviceId);
         }
@@ -1882,8 +2109,12 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(
                 rdna2,
                 rdna4,
+                wine,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                uniform_first_lane = larp_shader::emit::uniform_first_lane_enabled(),
+                loop_exit = larp_shader::emit::loop_exit_enabled(),
+                loop_tails = larp_shader::emit::loop_tails_enabled(),
                 coherent_views = larp_shader::emit::coherent_views_enabled(),
                 no_live_quads = larp_shader::emit::no_live_quads(),
                 kills_go_on = larp_shader::emit::kills_go_on_key().as_deref().unwrap_or("off"),
@@ -2087,10 +2318,8 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
-    /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
-    /// the buffer, the bytes used, and whether it is in the constant buffer
-    /// state (it decays to the common state when a submission has run).
-    card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// Device-local slabs for copies read by the list's constant buffer views.
+    card_constants: Mutex<CardConstants>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -2653,7 +2882,7 @@ fn record_twin_copy(
     // plane since shaders last wrote the twin. In the title
     // nothing writes that plane but the twin's pass (its 192 draws against
     // it only test), so the twin lacks nothing. Counted.
-    if colour && twin.plane.is_some() {
+    if colour && twin.has_plane() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
@@ -2751,28 +2980,67 @@ fn tiles_after_copies() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_TILES_AFTER_COPIES").map_or(true, |v| v.trim() != "0"))
 }
 
-/// Whether device-removed data is on (`LARP_D3D12_DRED`, in every
-/// build): the runtime keeps each list's commands by kind and how far the
-/// card came in it, and names what a faulting address lies in. A diagnostics
-/// build notes every command for it ([`HostList::note_op`]); a build
-/// without, the program of each of the title's draws and dispatches
-/// ([`HostList::note_program`]), so the report of either names the programs
-/// the card stood in.
-/// `LARP_D3D12_DRED=hw` is the lighter mode ([`dred_hw`]), not this.
-pub(crate) fn dred_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("LARP_D3D12_DRED")
-            .is_some_and(|v| !v.to_string_lossy().trim().eq_ignore_ascii_case("hw"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DredMode {
+    Off,
+    PageFaults,
+    Auto,
+    Full,
+}
+
+fn parse_dred(value: Option<&str>) -> DredMode {
+    match value.map(str::trim) {
+        None => DredMode::Off,
+        Some(v)
+            if v.is_empty() || ["0", "off", "false"].iter().any(|off| v.eq_ignore_ascii_case(off)) =>
+        {
+            DredMode::Off
+        }
+        Some(v) if v.eq_ignore_ascii_case("hw") => DredMode::PageFaults,
+        Some(v) if v.eq_ignore_ascii_case("auto") => DredMode::Auto,
+        Some(_) => DredMode::Full,
+    }
+}
+
+fn dred_mode() -> DredMode {
+    static MODE: OnceLock<DredMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var_os("LARP_D3D12_DRED");
+        parse_dred(value.as_ref().map(|v| v.to_string_lossy()).as_deref())
     })
 }
 
-/// Hardware DRED (auto-breadcrumbs + page-fault allocation data + resource
-/// names) without disabling `fold_barriers` / `can_park` or emitting markers:
-/// enabled by either `LARP_D3D12_DRED=1` or `LARP_D3D12_DRED=hw`.
+/// Only full DRED inserts per-command markers and changes barrier folding
+/// and list parking. Safe start uses D3D12's automatic breadcrumbs alone
+/// alongside page-fault reporting.
+pub(crate) fn dred_on() -> bool {
+    dred_mode() == DredMode::Full
+}
+
 pub(crate) fn dred_hw_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    dred_mode() != DredMode::Off
+}
+
+fn dred_names_on() -> bool {
+    dred_names_on_mode(dred_mode())
+}
+
+#[test]
+fn automatic_breadcrumbs_are_distinct_from_full_markers_and_faults_only() {
+    assert_eq!(parse_dred(None), DredMode::Off);
+    for off in ["0", "off", "false", ""] {
+        assert_eq!(parse_dred(Some(off)), DredMode::Off);
+    }
+    assert_eq!(parse_dred(Some(" HW ")), DredMode::PageFaults);
+    assert_eq!(parse_dred(Some("Auto")), DredMode::Auto);
+    assert_eq!(parse_dred(Some("1")), DredMode::Full);
+    assert!(!dred_names_on_mode(DredMode::Auto));
+    assert!(dred_names_on_mode(DredMode::PageFaults));
+    assert!(dred_names_on_mode(DredMode::Full));
+}
+
+fn dred_names_on_mode(mode: DredMode) -> bool {
+    matches!(mode, DredMode::PageFaults | DredMode::Full)
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -2856,7 +3124,7 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_hw_on() || aftermath_wanted() || std::env::var_os("LARP_NAME_OBJECTS").is_some()
+        dred_names_on() || aftermath_wanted() || std::env::var_os("LARP_NAME_OBJECTS").is_some()
     })
 }
 
@@ -2986,7 +3254,8 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    // Object, size and the time it returned to the pool.
+    kept: Vec<(T, u64, u64)>,
     bytes: u64,
 }
 
@@ -2997,25 +3266,159 @@ impl<T> Spare<T> {
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let at = self.kept.iter().rposition(|(_, s, _)| *s == size)?;
         self.bytes -= size;
         Some(self.kept.remove(at).0)
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
+    fn give(&mut self, thing: T, size: u64, most: u64, now: u64) -> Option<T> {
         if self.bytes + size > most {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        self.kept.push((thing, size, now));
         None
+    }
+
+    // The sweep runs on the submission thread. Bound driver releases per pool
+    // and return the objects so their destructors run after unlocking.
+    fn trim_idle(&mut self, now: u64, idle_ms: u64, on_card: impl Fn(&T) -> bool) -> Vec<T> {
+        let mut retired = Vec::new();
+        for (item, size, _) in self.kept.extract_if(.., |(item, _, since)| {
+            now.saturating_sub(*since) >= idle_ms && on_card(item)
+        }).take(TRIM_BATCH) {
+            self.bytes -= size;
+            retired.push(item);
+        }
+        retired
     }
 }
 
+const TRIM_BATCH: usize = 16;
+
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+const CARD_CONSTANT_FIRST: u64 = 256 << 10;
+const CARD_CONSTANT_LIMIT: u64 = 1 << 20;
+const CARD_CONSTANT_SPARE_MOST: u64 = 32 << 20;
+static CARD_CONSTANT_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+/// Only completed lists have returned these buffers. An allocation taken
+/// for another recording leaves the pool and gets a new age on return.
+pub(crate) fn trim_idle_list_buffers(now: u64, idle_ms: u64) {
+    let chunks = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let before = spare.bytes;
+        let chunks = spare.trim_idle(now, idle_ms, |chunk| chunk.card);
+        if !chunks.is_empty() {
+            let bytes = before - spare.bytes;
+            for i in [1, 3] {
+                ALIVE[i].fetch_sub(chunks.len() as u64, Ordering::Relaxed);
+                ALIVE[i + 1].fetch_sub(bytes, Ordering::Relaxed);
+            }
+        }
+        chunks
+    };
+    let slabs = CARD_CONSTANT_SPARE.lock().unwrap_or_else(|e| e.into_inner())
+        .trim_idle(now, idle_ms, |_| true);
+    drop((chunks, slabs));
+}
+
+#[cfg(test)]
+mod spare_buffer_tests {
+    use super::{Spare, TRIM_BATCH};
+
+    #[test]
+    fn cold_card_buffers_leave_recent_and_system_buffers_in_reuse_order() {
+        let mut pool = Spare::new();
+        assert_eq!(pool.give("card", 4, 16, 0), None);
+        assert_eq!(pool.give("system", 4, 16, 0), None);
+        assert_eq!(pool.give("recent", 4, 16, 1), None);
+        assert_eq!(pool.trim_idle(5, 5, |b| *b != "system"), ["card"]);
+        assert_eq!(pool.bytes, 8);
+        assert_eq!(pool.take(4), Some("recent"));
+        assert_eq!(pool.take(4), Some("system"));
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn reuse_restarts_the_idle_period() {
+        let mut pool = Spare::new();
+        pool.give(1, 4, 4, 0);
+        let buffer = pool.take(4).unwrap();
+        assert!(pool.trim_idle(10, 5, |_| true).is_empty());
+        pool.give(buffer, 4, 4, 10);
+        assert!(pool.trim_idle(14, 5, |_| true).is_empty());
+        assert_eq!(pool.trim_idle(15, 5, |_| true), [1]);
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn a_burst_drains_in_bounded_batches_and_restores_capacity() {
+        let mut pool = Spare::new();
+        let cap = TRIM_BATCH as u64 + 1;
+        for i in 0..cap {
+            assert_eq!(pool.give(i, 1, cap, 0), None);
+        }
+        assert_eq!(pool.give(cap, 1, cap, 0), Some(cap));
+        assert_eq!(pool.trim_idle(10, 5, |_| true).len(), TRIM_BATCH);
+        assert_eq!(pool.bytes, 1);
+        assert_eq!(pool.trim_idle(11, 5, |_| true), [cap - 1]);
+        assert_eq!(pool.give(0, cap, cap, 11), None);
+    }
+}
+
+#[derive(Default)]
+struct CardConstants {
+    slabs: Vec<(ID3D12Resource, u64)>,
+    /// Aligned bytes reserved across this recording, including earlier slabs.
+    used: u64,
+    /// Next offset in the current slab.
+    end: u64,
+}
+
+impl CardConstants {
+    fn reserve(&mut self, host: &Host, room: u64) -> Option<(&ID3D12Resource, u64)> {
+        // Keep the existing per-list limit and its caller's fallback.
+        if room > CARD_CONSTANT_LIMIT - self.used {
+            return None;
+        }
+        if self.slabs.last().is_none_or(|&(_, size)| self.end + room > size) {
+            let size = if self.slabs.is_empty() && room <= CARD_CONSTANT_FIRST {
+                CARD_CONSTANT_FIRST
+            } else {
+                CARD_CONSTANT_LIMIT
+            };
+            let spare = CARD_CONSTANT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size);
+            let buffer = match spare {
+                Some(buffer) => buffer,
+                None => {
+                    let buffer = host.uav_buffer(Pool::Bind, size)?;
+                    name(&buffer, || "list constants on the card".into());
+                    buffer
+                }
+            };
+            self.slabs.push((buffer, size));
+            self.end = 0;
+        }
+        let at = self.end;
+        self.end += room;
+        self.used += room;
+        self.slabs.last().map(|(buffer, _)| (buffer, at))
+    }
+
+    fn recycle(self) {
+        let now = COARSE_MS.load(Ordering::Relaxed);
+        for (buffer, size) in self.slabs {
+            let excess = CARD_CONSTANT_SPARE.lock().unwrap_or_else(|e| e.into_inner())
+                .give(buffer, size, CARD_CONSTANT_SPARE_MOST, now);
+            drop(excess);
+        }
+    }
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -3055,8 +3458,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = COARSE_MS.load(Ordering::Relaxed);
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, SPARE_MOST, now) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -7862,7 +8266,7 @@ impl Host {
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
-        let ops = crate::mips::take();
+        let (mut ops, ticket) = crate::mips::take();
         if ops.is_empty() {
             return;
         }
@@ -7908,11 +8312,7 @@ impl Host {
         let mut gpu_holds = Vec::new();
         // Pre-resolve every op's texture index once in O(1) so wave-batched
         // barriers can run without re-hashing or re-allocating.
-        enum ResolvedOp {
-            Upload { op_idx: usize, into: usize },
-            GpuUpload { op_idx: usize, into: usize },
-            Copy { op_idx: usize, from: usize, into: usize },
-        }
+        use mip_early::ResolvedOp;
         let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
@@ -7943,6 +8343,15 @@ impl Host {
                 }
             }
         }
+        // Consume a complete, closed list only if all of its uploads remain
+        // independent after resolution. The normal list still owns transitions.
+        let prefix = ticket.adopt(
+            &mut ops,
+            &resolved,
+            seen.len(),
+            |i| seen[i].state == D3D12_RESOURCE_STATE_COPY_DEST && !seen[i].hosted.ready(),
+            |i, texture| &seen[i].texture == texture,
+        );
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -7973,19 +8382,7 @@ impl Host {
                         match rop {
                             ResolvedOp::Upload { op_idx, into } => {
                                 if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
-                                    for &(subresource, footprint) in copies {
-                                        let to = D3D12_TEXTURE_COPY_LOCATION {
-                                            pResource: std::mem::transmute_copy(&seen[into].texture),
-                                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                        };
-                                        let from = D3D12_TEXTURE_COPY_LOCATION {
-                                            pResource: std::mem::transmute_copy(buffer),
-                                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                                        };
-                                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                    }
+                                    mip_early::record(&list, &seen[into].texture, buffer, copies);
                                 }
                             }
                             ResolvedOp::GpuUpload { op_idx, into } => {
@@ -8088,7 +8485,15 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     if let Some(batch) = coalesce.as_deref_mut() {
+                        if let Some((_, first)) = &prefix {
+                            batch.push(first.cast()?);
+                        }
                         batch.push(list.cast()?);
+                    } else if let Some((_, first)) = &prefix {
+                        crate::residency::execute(
+                            &self.queues[crate::queues::GRAPHICS],
+                            &[Some(first.cast()?), Some(list.cast()?)],
+                        );
                     } else {
                         crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     }
@@ -8122,6 +8527,9 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         } else {
             crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
+        }
+        if let Some(first) = prefix {
+            keep_small(number, first, Vec::new());
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
@@ -9364,13 +9772,12 @@ impl Host {
                     // first unfinished flight names it, [`wait_card`].)
                     say_flights(&flights, "landing at the removal", 3, true);
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
-                    fail(format_args!(
-                        "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
+                    let text = format!(
+                        "host GPU device removed after {} submissions sent ahead of {} lists",
                         flights.len(),
-                        runs.len(),
-                        self.removal_data(&runs),
-                        last_notes(&runs)
-                    ));
+                        runs.len()
+                    );
+                    fail_after(text, &runs);
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
@@ -9603,7 +10010,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false, None);
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false, None, None);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -9673,13 +10080,19 @@ impl Host {
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
+        display: Option<&FlipQueue>,
     ) -> windows::core::Result<u64> {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
-            unsafe { crate::residency::execute(&self.queues[queue], lists) };
+            unsafe {
+                match display {
+                    Some(q) => q.copy(lists)?,
+                    None => crate::residency::execute(&self.queues[queue], lists),
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -9708,6 +10121,7 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
+        display: Option<&FlipQueue>,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let actions = plan_group_actions(ends);
         let mut marks = Vec::with_capacity(ends.len());
@@ -9717,7 +10131,12 @@ impl Host {
                 GroupAction::ExecuteAndSignal(a, b) => {
                     crate::cardzones::sending(self, queue);
                     // SAFETY: closed lists and our queue.
-                    unsafe { crate::residency::execute(&self.queues[queue], &lists[a..b]) };
+                    unsafe {
+                        match display {
+                            Some(q) => q.copy(&lists[a..b])?,
+                            None => crate::residency::execute(&self.queues[queue], &lists[a..b]),
+                        }
+                    }
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
                     start = b;
@@ -9732,7 +10151,7 @@ impl Host {
                 }
             }
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        let last = self.send_lists(submitted, queue, &lists[start..], display)?;
         Ok((marks, last))
     }
 
@@ -10043,7 +10462,7 @@ impl Host {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             // Every detached list occurs at least once in `order`. Any
             // extra entry reuses the same native recording.
-            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), submitted)
+            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), submitted, None)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -10112,10 +10531,13 @@ impl Host {
     /// reads the texture the title presents and textures of the caller's
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
-    pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+    pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64, display: Option<&FlipQueue>) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
-            crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+            match display {
+                Some(q) => q.copy(&[Some(list.cast()?)])?,
+                None => crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]),
+            }
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }
         self.card_sent(crate::queues::GRAPHICS);
@@ -10127,9 +10549,9 @@ impl Host {
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList) -> u64 {
+    fn execute_own(&self, list: &HostList, display: Option<&FlipQueue>) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None) else {
+        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None, display) else {
             return 0;
         };
         let number = sent.number;
@@ -10210,6 +10632,7 @@ impl Host {
         after: [u64; 2],
         unique: bool,
         submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+        display: Option<&FlipQueue>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         sendprep::begin();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
@@ -10345,9 +10768,9 @@ impl Host {
         }
         let mut lists = SUBMIT_LISTS.take();
         lists.clear();
-        if lists.capacity() < 2 * runs.len() {
-            lists.reserve(2 * runs.len() - lists.capacity());
-        }
+        // `reserve` counts from the length (0 after the clear), so this keeps
+        // a capacity of at least two lists a run: no growth while filling.
+        lists.reserve(2 * runs.len());
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
@@ -10689,6 +11112,12 @@ impl Host {
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
+        // `LARP_SPARSE_CHECK`: every reserved chunk these lists hold has its
+        // mapping sent by now and counts a user (logs only).
+        if crate::sparse::check_on() {
+            let held: Vec<(u64, Vec<crate::sparse::SpanRef>)> = runs.iter().map(|l| (l.id(), l.held_spans())).collect();
+            crate::sparse::check(this_submission, &held);
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
@@ -10774,7 +11203,7 @@ impl Host {
                 // Skipping this wait on `own` lets a 0.05 ms Present finish and
                 // reset/free copy-queue allocators & buffers mid-DMA (0x887A0006).
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(&mut submitted, queue, &lists, &ends, display)
             });
             cut_executed.fire();
             self.card_sent(queue);
@@ -10876,7 +11305,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, display).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -10993,12 +11422,7 @@ impl Host {
                 let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
-            fail(format_args!(
-                "host GPU device removed after a submission of {} lists{}{}",
-                runs.len(),
-                self.removal_data(runs),
-                last_notes(runs)
-            ));
+            fail_after(format!("host GPU device removed after a submission of {} lists", runs.len()), runs);
         }
         submitting(3, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Back);
@@ -11073,14 +11497,31 @@ impl Host {
     fn removal_data(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
-            return if dred_hw_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
+            return if dred_hw_on() {
+                "; no device-removed data or breadcrumbs from this D3D12".to_owned()
+            } else {
+                String::new()
+            };
         };
         let mut text = String::new();
         let mut fault_va = None;
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
         unsafe {
-            if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
+            // A failed operation or a fence at its maximum can come before
+            // both the removal reason and the runtime's DRED outputs: an
+            // empty pair is asked for once more.
+            let mut fault = dred.GetPageFaultAllocationOutput1();
+            let mut crumbs = dred.GetAutoBreadcrumbsOutput();
+            let has_fault = fault.as_ref().is_ok_and(|f| f.PageFaultVA != 0);
+            let has_lists = crumbs.as_ref().is_ok_and(|c| !c.pHeadAutoBreadcrumbNode.is_null());
+            if dred_hw_on() && !has_fault && !has_lists {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                fault = dred.GetPageFaultAllocationOutput1();
+                crumbs = dred.GetAutoBreadcrumbsOutput();
+                text.push_str("; DRED retried after empty initial results");
+            }
+            if let Ok(fault) = fault
                 && fault.PageFaultVA != 0
             {
                 let va = fault.PageFaultVA;
@@ -11112,7 +11553,7 @@ impl Host {
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
-            let crumbs = match dred.GetAutoBreadcrumbsOutput() {
+            let crumbs = match crumbs {
                 Ok(crumbs) => crumbs,
                 Err(e) => {
                     text.push_str(&format!("; no breadcrumbs ({e})"));
@@ -11128,6 +11569,10 @@ impl Host {
                 let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
                 node = p.pNext;
+            }
+            if progress.is_empty() {
+                text.push_str("; no breadcrumb lists returned");
+                return text;
             }
             text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
@@ -11340,6 +11785,14 @@ impl Host {
 impl Drop for HostList {
     fn drop(&mut self) {
         self.finish_pending_close();
+        std::mem::take(self.card_constants.get_mut().unwrap_or_else(|e| e.into_inner())).recycle();
+    }
+}
+
+#[inline(always)]
+fn set_dirty_bits(dirty: &std::sync::atomic::AtomicU16, bit: u16) {
+    if dirty.load(Ordering::Relaxed) & bit != bit {
+        dirty.fetch_or(bit, Ordering::Relaxed);
     }
 }
 
@@ -11565,9 +12018,7 @@ impl HostList {
 
     #[inline(always)]
     fn mark_dirty(&self, bit: u16) {
-        if self.dirty.load(Ordering::Relaxed) & bit == 0 {
-            self.dirty.fetch_or(bit, Ordering::Relaxed);
-        }
+        set_dirty_bits(&self.dirty, bit);
     }
 
     #[inline(always)]
@@ -11625,16 +12076,24 @@ impl HostList {
         if dirty & DIRTY_CARD_READS != 0 {
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        // The submission's ranges go with their dirty bits: a list released
+        // without being submitted would otherwise keep them, and its next
+        // recording append to them (upstream vodka #4111).
+        if dirty & DIRTY_CARD_DECLARED != 0 {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_CLOSED != 0 {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        if dirty & DIRTY_CARD_CONSTANTS != 0
-            && let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
+        if dirty & DIRTY_CARD_CONSTANTS != 0 {
+            // Every submission has run. The slabs are back in COMMON and
+            // can be used by another list, even on a different queue.
+            let constants = std::mem::take(&mut *self.card_constants.lock().unwrap_or_else(|e| e.into_inner()));
+            constants.recycle();
         }
         if dirty & DIRTY_NOTES != 0 {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11809,6 +12268,81 @@ impl HostList {
     /// (`crate::draw`'s `Seen`).
     pub(crate) fn texture_writes(&self) -> u64 {
         self.texture_writes.load(Ordering::Relaxed)
+    }
+
+    /// Read-only check for [`crate::texture::alias`]: whether `placed` has not
+    /// been copied in this list yet or `source` was last used outside
+    /// `TEXTURE_READ`, without mutating `first_use` or `uses` bookkeeping.
+    pub(crate) fn needs_alias_copy(
+        &self,
+        placed: usize,
+        source: Option<&std::sync::Arc<crate::resource::HostTexture>>,
+    ) -> bool {
+        if !self.deferred().textures.contains(&placed) {
+            return true;
+        }
+        let Some(copy) = source else {
+            return false;
+        };
+        let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
+        let slot = used_lately_slot(copy_ptr);
+        if !cfg!(feature = "diagnostics")
+            && copy.rest().is_none()
+            && self.used_lately_copy[slot].load(Ordering::Relaxed) == copy_ptr
+            && use_class(self.used_lately_wanted[slot].load(Ordering::Relaxed)) == TEXTURE_READ
+        {
+            return false;
+        }
+        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        named.get(&copy_ptr).is_none_or(|n| n.last != TEXTURE_READ)
+    }
+
+    /// Per-subresource host layouts of `copy` established by this command list's
+    /// own entries, for bracketing an in-list layer copy read while keeping
+    /// `LAYOUT_SHADER_RESOURCE` intact (`LARP_KEEP_SRV_LAYOUT=1`).
+    ///
+    /// Returns `None` if any subresource was not transitioned in this list
+    /// (its layout at execution time depends on submission order and cannot be
+    /// known at record time).
+    pub(crate) fn layouts_for_read_copy(
+        &self,
+        copy: &crate::resource::HostTexture,
+    ) -> Option<Vec<([u32; 6], u32)>> {
+        if !self.has_dirty(DIRTY_ENTRIES) {
+            return None;
+        }
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        resolve_layouts_for_read_copy(
+            copy.shape(),
+            entries
+                .iter()
+                .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+                .map(|(_, sub, stated)| (*sub, *stated)),
+        )
+    }
+
+    /// Host layout of subresource 0 of `copy` established by this command
+    /// list's own entries, without allocating or requiring other subresources
+    /// to have been transitioned in-list.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn layout_for_first_subresource(
+        &self,
+        copy: &crate::resource::HostTexture,
+    ) -> Option<u32> {
+        if !self.has_dirty(DIRTY_ENTRIES) {
+            return None;
+        }
+        let shape = copy.shape();
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut layout = None;
+        for (held, sub, stated) in entries.iter() {
+            if std::ptr::eq(std::sync::Arc::as_ptr(held), copy)
+                && crate::barriers::subresource_in_range(shape, *sub, 0)
+            {
+                layout = Some(*stated);
+            }
+        }
+        layout
     }
 
     /// Notes that this list recorded a ray-tracing traversal read so cross-queue
@@ -11994,7 +12528,7 @@ impl HostList {
             twin.colour.texture.as_raw() as usize,
             sub,
             depth.shape(),
-            twin.plane.is_some(),
+            twin.has_plane(),
         );
         if let Some(sync) = sync
             && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
@@ -12062,7 +12596,7 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
+        let Some(plane) = twin.plane_if_made() else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
@@ -12279,53 +12813,28 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        const SIZE: u64 = 1 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
-        if len == 0 || shadow.left(address) < len {
+        if len == 0 || len > CARD_CONSTANT_LIMIT || shadow.left(address) < len {
             return None;
         }
         let room = len.next_multiple_of(256);
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
-        if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
-            *c = Some((buffer, 0, false));
-        }
-        let (buffer, used, readable) = c.as_mut()?;
-        let buffer: &ID3D12Resource = buffer;
-        if *used + room > SIZE {
-            return None;
-        }
-        let at = *used;
-        *used += room;
-        // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): every read state a shader's buffer takes on this
-        // command list type (Issue #206: omit PIXEL_SHADER_RESOURCE on COMPUTE).
-        let constants = if self.compute {
-            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-        } else {
-            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-        };
+        let (buffer, at) = c.reserve(host, room)?;
+        // A slab's first copy is at 0; after it this list's shaders can read
+        // the slab (`crate::barriers::card_copy_after`).
+        let was_readable = at != 0;
         self.note_gpu_work();
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            // Enhanced barriers, not a legacy UAV barrier: the copy must see
+            // what this list's compute shaders wrote to the shadow (the
+            // weather particles' counters: the falling rain).
+            crate::barriers::card_copy_before(self, Some(&shadow.buffer), buffer, was_readable);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
-            *readable = true;
+            crate::barriers::card_copy_after(self, Some(&shadow.buffer), buffer);
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
                 address as usize,
@@ -12977,6 +13486,16 @@ impl HostList {
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
         self.deferred().held.push(thing);
+    }
+
+    /// The spans of reserved buffers the list holds ([`HostList::hold`]),
+    /// for `crate::sparse::check`.
+    pub(crate) fn held_spans(&self) -> Vec<crate::sparse::SpanRef> {
+        let mut out = Vec::new();
+        for thing in &self.deferred().held {
+            crate::rt::held_spans(thing.as_ref(), &mut out);
+        }
+        out
     }
 
     /// The title's occlusion queries on the list (`crate::query`).
@@ -13998,6 +14517,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::residency_priority::set_resource(&self.device, b, crate::residency_priority::Priority::Low);
                 note_buffer("read-back", b, size);
             }),
             Err(e) => {
@@ -14070,6 +14590,11 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency_priority::set_resource(
+                        &self.device,
+                        b,
+                        crate::residency_priority::Priority::Low,
+                    );
                     note_buffer("upload", b, size);
                 })?,
                 data.cast(),
@@ -14115,6 +14640,12 @@ fn own_buffers() -> u32 {
         tracing::info!(buffers = n, "swap chain: buffer count");
         n
     })
+}
+
+/// The swap chain's buffers as it is made ([`buffers`]), for how far the
+/// title's frames run ahead of the card (`crate::slotfree`).
+pub(crate) fn swap_buffers() -> u32 {
+    buffers()
 }
 
 fn buffers() -> u32 {
@@ -14178,7 +14709,50 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
     (0, present_flags())
 }
 
+/// Execute all back-buffer writes on the swap chain's own direct queue.
+/// The graphics queue waits for the copy, never for the pacing delay.
+pub(crate) struct FlipQueue {
+    graphics: ID3D12CommandQueue,
+    display: ID3D12CommandQueue,
+    written: ID3D12Fence,
+    copied: ID3D12Fence,
+    serial: AtomicU64,
+}
+
+impl FlipQueue {
+    fn new(host: &Host) -> windows::core::Result<Self> {
+        // SAFETY: a direct queue and two private single-writer fences on this device.
+        unsafe {
+            Ok(Self {
+                graphics: host.queues[crate::queues::GRAPHICS].clone(),
+                display: host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })?,
+                written: host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                copied: host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                serial: AtomicU64::new(0),
+            })
+        }
+    }
+
+    /// Safety: closed lists for this direct queue, serialized by the presenter.
+    unsafe fn copy(&self, lists: &[Option<ID3D12CommandList>]) -> windows::core::Result<()> {
+        let id = self.serial.fetch_add(1, Ordering::Relaxed) + 1;
+        // SAFETY: single-writer fences, both waits follow their signals.
+        // Existing graphics retirement fences still cover the whole copy.
+        unsafe {
+            self.graphics.Signal(&self.written, id)?;
+            self.display.Wait(&self.written, id)?;
+            crate::residency::execute(&self.display, lists);
+            self.display.Signal(&self.copied, id)?;
+            self.graphics.Wait(&self.copied, id)
+        }
+    }
+}
+
 struct Presenter {
+    flip_queue: Option<std::sync::Arc<FlipQueue>>,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -14365,7 +14939,7 @@ impl Meter {
             self.intervals.push(dt_us);
             crate::frametimes::note((now - before).as_micros() as u64);
             let thresh = hitch_threshold_us();
-            if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::holding_input() {
+            if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
                 tracing::warn!(
@@ -14376,10 +14950,13 @@ impl Meter {
                     pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
                     gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
                     thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
+                    thin_boosts = crate::list::thin_boosts(),
                     reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
                     pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
+                    tex_make_ms = format_args!("{:.1}", h_us[HITCH_TEX_MAKE] as f64 / 1e3),
+                    tex_made = h_us[HITCH_TEX_COUNT],
                     draws = frame_draws,
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
@@ -14544,6 +15121,7 @@ impl Meter {
             // The layer's allocator makes no such changes: its own line.
             crate::pager::line(frames);
             crate::mips::line(frames);
+            mip_early::line();
             crate::slotfree::line(frames);
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
@@ -14708,7 +15286,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | Kittycar by xeo {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -14817,7 +15395,10 @@ impl Host {
             // Advance the target-view epoch strictly before `ResizeBuffers`
             // releases the old back buffers (`self.presenter` is locked).
             invalidate_target_views();
-            crate::dlssfg::before_resize();
+            if !crate::dlssfg::before_resize() {
+                tracing::warn!("swap chain: deferring resize until presentation copies finish");
+                return None;
+            }
             crate::framewarp::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -14858,11 +15439,14 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let shot = crate::capture::take_shot();
+        let read_now = shot.is_some() || crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        // Sharpening turned off: its idle scratch texture goes (#3741).
+        crate::sharpen::trim_disabled();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, p.flip_queue.as_ref());
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);
@@ -14957,7 +15541,7 @@ impl Host {
                     crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
                 }
             }
-            let capture = crate::capture::wanted(frame)
+            let capture = (shot.is_some() || crate::capture::wanted(frame))
                 .then(|| {
                     if drawn && !crate::capture::scene_only() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -14967,14 +15551,14 @@ impl Host {
                     }
                 })
                 .flatten();
-            // The layer's panel over the frame, if one shows (expects and leaves `back` in COPY_DEST).
-            // When the overlay is hidden, skip the redundant `state -> COPY_DEST` barrier and
-            // transition directly `state -> PRESENT` below.
+            // The layer's panels blended over the frame, if one shows
+            // (`back` a render target). This presenter always submits the
+            // list below before another present can use the panel.
             let overlay = if crate::overlay::shown() {
-                if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 }
-                crate::overlay::record(self, list, &back, format, width, height)
+                crate::overlay::record(self, list, &back, format, width, height).map(|batch| batch.submitted())
             } else {
                 None
             };
@@ -14991,12 +15575,12 @@ impl Host {
             copy.close();
             let flown = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let flown = self.execute_own(copy, p.flip_queue.as_deref());
                     p.ahead[i].1 = flown;
                     flown
                 }
                 None => {
-                    self.execute(&[copy]);
+                    let _ = self.submit(&[copy], false, false, crate::queues::GRAPHICS, [0; 2], false, None, p.flip_queue.as_deref());
                     0
                 }
             };
@@ -15007,7 +15591,7 @@ impl Host {
                 retire(panel);
             }
             if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+                crate::capture::save_read_back(frame, shot, &buffer, &footprint);
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
@@ -15113,14 +15697,35 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            let mut flip_queue = None;
             let swap_chain = if let Some(intel) =
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
                 intel
             } else {
-                let swap_chain = factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?;
+                let adaptive = crate::fgpacing::adaptive() && !crate::fsrfg::proxy_asked()
+                    && !crate::streamline::active() && !crate::xefg::on();
+                let make = |q: &ID3D12CommandQueue| {
+                    factory.CreateSwapChainForHwnd(q, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()
+                };
+                let custom = adaptive.then(|| {
+                    let q = FlipQueue::new(self)?;
+                    let chain = make(&q.display)?;
+                    Ok::<_, windows::core::Error>((chain, q))
+                });
+                let swap_chain = match custom {
+                    Some(Ok((chain, q))) => {
+                        tracing::info!("FSR pacing: adaptive presentation queue enabled");
+                        flip_queue = Some(std::sync::Arc::new(q));
+                        chain
+                    }
+                    other => {
+                        if let Some(Err(error)) = other {
+                            tracing::warn!(%error, "FSR pacing: falling back to default queue");
+                        }
+                        make(&self.queues[crate::queues::GRAPHICS])?
+                    }
+                };
                 match crate::fsrfg::wrap(swap_chain, &self.queues[crate::queues::GRAPHICS]) {
                     Ok(amd) => amd,
                     Err(Some(ours)) => ours,
@@ -15177,6 +15782,7 @@ impl Host {
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
+                flip_queue,
                 swap_chain,
                 width,
                 height,
@@ -15192,69 +15798,171 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
+///
+/// Native mods run in this process too and may make their own top-level
+/// windows: a trainer's overlay, or a mod's warning dialog left open while
+/// the swap chain is made (#337), which then got the picture while the
+/// title's window stayed white. The title's windows carry the property the
+/// HLE `CreateWindowEx` hook leaves on them (`larp.wndproc`), so those win.
+/// A window without it is only taken if it is plausibly a game window (not
+/// a tool, no-activate or transparent window, not a standard dialog, not
+/// tiny), and only while the title has made no window at all: if its window
+/// exists but is not shown yet, another window must not win the race, so the
+/// layer makes its own window instead, as it does without mods. Ported from
+/// skuza-oss/vodka#3996, with the dialog exclusion added.
 fn title_window() -> Option<HWND> {
+    #[derive(Default)]
+    struct Found {
+        title: Option<HWND>,
+        other: Option<HWND>,
+        title_hidden: bool,
+    }
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
-            if process == windows::Win32::System::Threading::GetCurrentProcessId()
-                && IsWindowVisible(hwnd).as_bool()
-            {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+            if process != windows::Win32::System::Threading::GetCurrentProcessId() {
+                return true.into();
+            }
+            let found = &mut *(found.0 as *mut Found);
+            let hooked = !GetPropW(hwnd, w!("larp.wndproc")).0.is_null();
+            if !IsWindowVisible(hwnd).as_bool() {
+                found.title_hidden |= hooked;
+                return true.into();
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let mut class = [0u16; 16];
+            let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            let dialog = is_dialog_class(&class[..len.min(class.len())]);
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let (width, height) = (client.right - client.left, client.bottom - client.top);
+            match window_candidate(hooked, ex_style, dialog, width, height) {
+                WindowCandidate::Title => {
+                    found.title = Some(hwnd);
+                    return false.into();
+                }
+                WindowCandidate::Other if found.other.is_none() => found.other = Some(hwnd),
+                _ => {}
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
+    let mut found = Found::default();
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    let chosen = pick_window(found.title, found.other, found.title_hidden);
+    if found.title.is_none() && found.other.is_some() {
+        if chosen.is_some() {
+            tracing::info!(
+                "swap chain: the title made no window yet; using another window of this process"
+            );
+        } else {
+            tracing::info!(
+                "swap chain: the title's window is not shown yet; \
+                 not using another window of this process"
+            );
+        }
+    }
+    chosen
+}
+
+/// The title's shown window, else another plausible window of this process,
+/// but only while the title has no window at all (`title_hidden`: it has one
+/// that is not shown yet).
+fn pick_window<T>(title: Option<T>, other: Option<T>, title_hidden: bool) -> Option<T> {
+    title.or(if title_hidden { None } else { other })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WindowCandidate {
+    /// Made by the title (hooked by the HLE `CreateWindowEx`).
+    Title,
+    /// Not the title's, but could be a game window.
+    Other,
+    /// A tool, overlay or dialog window (a mod's), never presented to.
+    No,
+}
+
+/// The smallest client area a window not made by the title must have to be
+/// presented to.
+const MIN_FOREIGN_WINDOW: (i32, i32) = (320, 200);
+
+/// The class of a standard Win32 dialog (`MessageBox`, `DialogBox`): `#32770`.
+fn is_dialog_class(class: &[u16]) -> bool {
+    class.iter().copied().eq("#32770".encode_utf16())
+}
+
+fn window_candidate(
+    hooked: bool,
+    ex_style: u32,
+    dialog: bool,
+    width: i32,
+    height: i32,
+) -> WindowCandidate {
+    if hooked {
+        WindowCandidate::Title
+    } else if dialog
+        || ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0
+        || width < MIN_FOREIGN_WINDOW.0
+        || height < MIN_FOREIGN_WINDOW.1
+    {
+        WindowCandidate::No
+    } else {
+        WindowCandidate::Other
+    }
+}
+
+#[cfg(test)]
+mod title_window_tests {
+    use super::*;
+
+    #[test]
+    fn a_mod_window_is_never_presented_to() {
+        // A trainer's hidden 1x1 menu and 64x64 overlay windows (skuza-oss/vodka#3989).
+        assert_eq!(window_candidate(false, 0, false, 1, 1), WindowCandidate::No);
+        assert_eq!(window_candidate(false, 0, false, 64, 64), WindowCandidate::No);
+        assert_eq!(
+            window_candidate(false, WS_EX_TOOLWINDOW.0, false, 2560, 1440),
+            WindowCandidate::No
+        );
+        assert_eq!(
+            window_candidate(false, WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0, false, 2560, 1440),
+            WindowCandidate::No
+        );
+        // #337: a mod's 720x420 warning dialog, larger than the size floor.
+        assert_eq!(window_candidate(false, 0, true, 720, 420), WindowCandidate::No);
+        assert_eq!(window_candidate(false, 0, false, 2458, 1353), WindowCandidate::Other);
+    }
+
+    #[test]
+    fn a_mod_window_never_beats_a_title_window_not_shown_yet() {
+        assert_eq!(pick_window(None, Some(2), true), None);
+        assert_eq!(pick_window(None, Some(2), false), Some(2));
+        assert_eq!(pick_window(Some(1), Some(2), true), Some(1));
+        assert_eq!(pick_window::<u8>(None, None, false), None);
+    }
+
+    #[test]
+    fn the_titles_window_wins_whatever_its_shape() {
+        assert_eq!(window_candidate(true, 0, false, 2458, 1353), WindowCandidate::Title);
+        assert_eq!(window_candidate(true, WS_EX_TOOLWINDOW.0, true, 1, 1), WindowCandidate::Title);
+    }
+
+    #[test]
+    fn only_the_dialog_class_counts_as_a_dialog() {
+        let utf16 = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        assert!(is_dialog_class(&utf16("#32770")));
+        assert!(!is_dialog_class(&utf16("#3277")));
+        assert!(!is_dialog_class(&utf16("#327700")));
+        assert!(!is_dialog_class(&utf16("LarpWindow")));
+        assert!(!is_dialog_class(&[]));
+    }
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// The DPI of the monitor the picture's window is on, and the height of the
-/// window's client area in that monitor's pixels: for the size of what the
-/// layer draws over the picture (`crate::overlay`). Asked as a thread that
-/// knows each monitor's DPI, whatever the process declared of itself (one
-/// that declared nothing is told 96 and a client area scaled to match).
-pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
-    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-    }
-    #[link(name = "shcore")]
-    unsafe extern "system" {
-        fn GetDpiForMonitor(monitor: *mut std::ffi::c_void, kind: u32, x: *mut u32, y: *mut u32) -> i32;
-    }
-    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-    const PER_MONITOR: isize = -4;
-    /// `MDT_EFFECTIVE_DPI`.
-    const EFFECTIVE: u32 = 0;
-    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
-    if hwnd.0.is_null() {
-        return None;
-    }
-    // SAFETY: plain queries of a window of this process; the thread's
-    // context is put back as it was.
-    unsafe {
-        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-        let (mut x, mut y) = (0u32, 0u32);
-        let asked = GetDpiForMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0, EFFECTIVE, &mut x, &mut y);
-        let mut client = RECT::default();
-        let sized = GetClientRect(hwnd, &mut client);
-        if was != 0 {
-            SetThreadDpiAwarenessContext(was);
-        }
-        (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top).then(|| (y, (client.bottom - client.top) as u32))
-    }
-}
 
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
@@ -15490,6 +16198,11 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency_priority::set_resource(
+                        &self.device,
+                        b,
+                        crate::residency_priority::Priority::Low,
+                    );
                     note_buffer("shared", b, size);
                 })?,
                 data.cast(),
@@ -15563,6 +16276,11 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency_priority::set_resource(
+                        &self.device,
+                        b,
+                        crate::residency_priority::Priority::Elevated,
+                    );
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
@@ -15615,6 +16333,11 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::residency_priority::set_resource(
+                    &self.device,
+                    b,
+                    crate::residency_priority::Priority::Elevated,
+                );
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -15739,6 +16462,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        crate::residency_priority::set_heap(&self.device, &heap, crate::residency_priority::Priority::Elevated);
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -15788,6 +16512,7 @@ impl Host {
             return None;
         }
         crate::hostmem::heap(pool, &heap);
+        crate::residency_priority::set_heap(&self.device, &heap, crate::residency_priority::Priority::Elevated);
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }
@@ -17381,5 +18106,182 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+/// Pure subresource-layout resolver backing [`HostList::layouts_for_read_copy`].
+///
+/// Only uses transitions recorded in this command list (`in_list`). Returns
+/// `None` whenever any subresource's layout was not established in this list so
+/// callers never emit an enhanced barrier with a guessed `LayoutBefore`.
+fn resolve_layouts_for_read_copy(
+    shape: [u32; 3],
+    in_list: impl IntoIterator<Item = ([u32; 6], u32)>,
+) -> Option<Vec<([u32; 6], u32)>> {
+    let [mips, slices, planes] = shape;
+    let total = mips.checked_mul(slices)?.checked_mul(planes)? as usize;
+    if total == 0 {
+        return None;
+    }
+    let mut saw_any = false;
+    let mut all: Option<u32> = None;
+    let mut each: Vec<Option<u32>> = Vec::new();
+    for (sub, layout) in in_list {
+        saw_any = true;
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            all = Some(layout);
+            each.clear();
+            continue;
+        }
+        if each.is_empty() {
+            if all == Some(layout) {
+                continue;
+            }
+            each = vec![all; total];
+            all = None;
+        }
+        if sub[1] == 0 {
+            if let Some(slot) = each.get_mut(sub[0] as usize) {
+                *slot = Some(layout);
+            }
+        } else {
+            for plane in sub[4]..sub[4].saturating_add(sub[5]).min(planes) {
+                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
+                        let idx = (mip + slice * mips + plane * mips * slices) as usize;
+                        if let Some(slot) = each.get_mut(idx) {
+                            *slot = Some(layout);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !saw_any {
+        return None;
+    }
+    if !each.is_empty() {
+        if let Some(first) = each[0]
+            && each.iter().all(|&l| l == Some(first))
+        {
+            return Some(vec![(crate::barriers::WHOLE, first)]);
+        }
+        let resolved: Option<Vec<_>> = each
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| l.map(|layout| ([i as u32, 0, 0, 0, 0, 0], layout)))
+            .collect();
+        resolved
+    } else {
+        all.map(|layout| vec![(crate::barriers::WHOLE, layout)])
+    }
+}
+
+/// The place of the card with the most memory of its own among `cards`
+/// (whether it is a software one, its memory).
+fn most_memory(cards: &[(bool, usize)]) -> Option<usize> {
+    (0..cards.len()).filter(|&i| !cards[i].0).max_by_key(|&i| cards[i].1)
+}
+
+/// The card `LARP_GPU=high` asks for.
+fn roomiest_card() -> Option<windows::core::IUnknown> {
+    // SAFETY: plain DXGI calls.
+    let cards: Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        (0..).map_while(|i| factory.EnumAdapters1(i).ok()).filter_map(|a| a.GetDesc1().ok().map(|d| (a, d))).collect()
+    };
+    let software = |d: &DXGI_ADAPTER_DESC1| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+    let best = most_memory(&cards.iter().map(|(_, d)| (software(d), d.DedicatedVideoMemory)).collect::<Vec<_>>())?;
+    let (card, desc) = &cards[best];
+    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    tracing::info!(card = String::from_utf16_lossy(&desc.Description[..end]), "LARP_GPU=high: the card with the most memory");
+    card.cast().ok()
+}
+
+#[cfg(test)]
+mod card_choice_tests {
+    #[test]
+    fn the_roomiest_card_is_the_one_with_the_most_memory_of_its_own() {
+        // As Windows lists them with no display on: the processor's graphics first.
+        let (software, card) = (true, false);
+        assert_eq!(super::most_memory(&[(card, 485), (card, 24516), (software, 0)]), Some(1));
+        assert_eq!(super::most_memory(&[(software, 99999), (card, 485)]), Some(1));
+        assert_eq!(super::most_memory(&[(software, 0)]), None);
+    }
+}
+
+#[cfg(test)]
+mod read_copy_layout_tests {
+    use super::*;
+    use crate::barriers::{LAYOUT_COPY_SOURCE, LAYOUT_SHADER_RESOURCE, WHOLE};
+
+    #[test]
+    fn layouts_for_read_copy_requires_known_in_list_transitions() {
+        const LAYOUT_GENERIC_READ: u32 = 1;
+
+        // No in-list transition: layout at execution time is unknown -> None.
+        assert_eq!(resolve_layouts_for_read_copy([1, 1, 1], []), None);
+
+        // Partial subresource transition without prior WHOLE -> None.
+        assert_eq!(
+            resolve_layouts_for_read_copy([2, 1, 1], [([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE)]),
+            None,
+        );
+
+        // WHOLE transition establishes exact layout.
+        assert_eq!(
+            resolve_layouts_for_read_copy([2, 1, 1], [(WHOLE, LAYOUT_SHADER_RESOURCE)]),
+            Some(vec![(WHOLE, LAYOUT_SHADER_RESOURCE)]),
+        );
+
+        // WHOLE followed by subresource range yields exact per-subresource layouts.
+        let range = [1, 1, 0, 2, 0, 1];
+        assert_eq!(
+            resolve_layouts_for_read_copy(
+                [2, 2, 1],
+                [(WHOLE, LAYOUT_SHADER_RESOURCE), (range, LAYOUT_GENERIC_READ)],
+            ),
+            Some(vec![
+                ([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+                ([2, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ([3, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+            ]),
+        );
+
+        // Every subresource transitioned individually to different layouts yields per-subresource entries.
+        assert_eq!(
+            resolve_layouts_for_read_copy(
+                [2, 1, 1],
+                [
+                    ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+                    ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+                ],
+            ),
+            Some(vec![
+                ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+                ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+            ]),
+        );
+
+        // Every subresource transitioned individually to the same layout collapses to WHOLE.
+        assert_eq!(
+            resolve_layouts_for_read_copy(
+                [2, 1, 1],
+                [
+                    ([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                    ([1, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ],
+            ),
+            Some(vec![(WHOLE, LAYOUT_SHADER_RESOURCE)]),
+        );
+    }
+
+    #[test]
+    fn mark_dirty_sets_all_bits_in_multi_bit_mask() {
+        let dirty = std::sync::atomic::AtomicU16::new(DIRTY_NAMED);
+        set_dirty_bits(&dirty, DIRTY_NAMED | DIRTY_ENTRIES);
+        assert_ne!(dirty.load(Ordering::Relaxed) & DIRTY_ENTRIES, 0);
+        assert_eq!(dirty.load(Ordering::Relaxed), DIRTY_NAMED | DIRTY_ENTRIES);
     }
 }

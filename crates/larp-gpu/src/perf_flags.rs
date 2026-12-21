@@ -57,6 +57,25 @@ pub(crate) fn async_resident() -> bool {
     env_bool(&ON, "LARP_ASYNC_RESIDENT", "asynchronous residency of new read-only textures")
 }
 
+/// cache-v06: translated shaders and pipeline blobs kept in packfiles
+/// (`larp_pipeline::pack`; `LARP_CACHE_PACK`, default on). Off: a file per
+/// entry, as before, and the packs are left alone.
+#[inline]
+pub(crate) fn cache_pack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_CACHE_PACK", "cache-v06 packfiles for shaders and pipeline blobs")
+}
+
+/// A texture's paging wait past one heartbeat on a card at its target
+/// (`crate::residency`, `crate::cardmem`): the streaming pressure raises at
+/// once and the next sweep lets every empty card heap go
+/// (`LARP_PAGING_SHED`, default on).
+#[inline]
+pub(crate) fn paging_shed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_PAGING_SHED", "shed VRAM at once after a paging stall")
+}
+
 /// Refill spares in the background once a quarter of the arena is used.
 #[inline]
 pub(crate) fn upload_arena_ahead() -> bool {
@@ -69,6 +88,25 @@ pub(crate) fn upload_arena_ahead() -> bool {
 pub(crate) fn upload_heap_retain() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_UPLOAD_HEAP_RETAIN", "bounded upload heap reserve")
+}
+
+/// The card-pressure sweep (`crate::heaps::trim_idle_card_spare`) also lets go
+/// of pooled list scratch chunks and card constant slabs left idle
+/// (`crate::host::trim_idle_list_buffers`; `LARP_TRIM_LIST_BUFFERS`, default
+/// on). Off: they stay pooled until reused, as before.
+#[inline]
+pub(crate) fn trim_list_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_TRIM_LIST_BUFFERS", "idle list buffers trimmed under card pressure")
+}
+
+/// The streamed textures' heaps' growth check (`crate::cardmem::may_grow`)
+/// also counts the copies admitted since the last memory sample
+/// (`LARP_GROW_COUNTS_COPIES`, default on). Off: only the heaps' own growth.
+#[inline]
+pub(crate) fn grow_counts_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_GROW_COUNTS_COPIES", "texture heap growth counts admitted copies")
 }
 
 #[cfg(test)]

@@ -1970,6 +1970,13 @@ fn piece_at(start: usize, len: usize, piece: usize) -> (usize, usize) {
 /// bytes.
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// How many windows outside buffers are alive now (4 MiB of the PC's memory
+/// or the card's each), for the card memory summary in every build: a slot
+/// that shows one keeps it, so a long run's lines show whether they pile up.
+pub(crate) fn loose_windows() -> usize {
+    LOOSE.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 /// For the memory line: the windows let go since the start and their
 /// bytes, and of the bytes of the windows alive, how many lie between the
 /// lowest and the highest address ever asked for in each.
@@ -2413,7 +2420,10 @@ impl Shadow {
         });
         let buffer = match pooled {
             Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+            // Packed with other small copies where `crate::copyheaps` takes
+            // it (an AMD card short of memory), else on its own.
+            None => crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset))))
+                .or_else(|| host()?.owned_title_buffer(size, None))?,
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -2614,7 +2624,13 @@ impl Shadow {
         };
         let (buffer, object_direct) = match direct {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map)))),
-            None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None),
+            // Packed with other small copies where `crate::copyheaps` takes
+            // it (an AMD card short of memory), else on its own.
+            None => (
+                crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
+                    .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?,
+                None,
+            ),
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.

@@ -994,7 +994,14 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva),
+        Ok(()) => {
+            // Only a successfully installed loading barrier can replace the menu input hold.
+            if larp_gpu::pipeline::render_phase_wait_installed() {
+                tracing::info!("pipelines: menu input enabled during startup, waiting at render phases");
+            } else {
+                tracing::info!("pipelines: menu input held during startup (LARP_MENU_INPUT_HOLD)");
+            }
+        }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }
@@ -1008,6 +1015,7 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    larp_hle::world::ticked();
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -1055,6 +1063,9 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
             Ok(()) => {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
+                if std::ptr::eq(original, &INGAME_TICK) {
+                    larp_hle::world::set_hooked();
+                }
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
                 }
@@ -2107,7 +2118,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
 /// `jmp rel8`. Both guards are compared before either is written. Call before the title runs.
 ///
 /// From Darner's vi_patch (crates/darner-loader/src/vi_patch.rs, GPL-3.0, TrustNo1,
-/// git.gtahub.st/trustno1/Darner, release v2026.12.04.01), one of ZiZc3's VI-Patch effects.
+/// Darner by TrustNo1, release v2026.12.04.01), one of ZiZc3's VI-Patch effects.
 pub fn aim_vignette(blake3_hex: &str, base: usize) {
     use larp_game::settings::ScreenEffect;
     if larp_hle::settings::screen_effect_kept(ScreenEffect::AimVignette) {
@@ -2214,15 +2225,45 @@ extern "C" fn first_person_select() {
     )
 }
 
-/// Detours the title's camera selector in the image at `base`, if it is a
-/// build we have it for: the `first_person` option (the settings file, the
-/// menu's row, F7) then switches the title's first-person view. Call
-/// before the title runs.
+/// Returns true when the selector hook must not be installed.
+fn install_first_person_prompt(
+    disabled: bool,
+    install: impl FnOnce() -> Result<(), larp_hle::firstperson::native::InstallError>,
+) -> bool {
+    if disabled {
+        tracing::info!("first-person: native prompt disabled (LARP_NO_FIRST_PERSON_PROMPT); using F7 and settings");
+        return false;
+    }
+    match install() {
+        Ok(()) => true,
+        Err(e) if e.rolled_back => {
+            tracing::warn!("first-person prompt unavailable; using F7 and settings: {}", e.message);
+            false
+        }
+        Err(e) => {
+            tracing::error!("first-person prompt hook could not be rolled back: {}", e.message);
+            true
+        }
+    }
+}
+
+/// Install the native camera prompt, or fall back to the camera-selector
+/// hook, before the title runs.
 pub fn first_person(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
         tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
         return;
     };
+    if let Some(prompt) = &p.native_prompt
+        && install_first_person_prompt(larp_core::switch::on("LARP_NO_FIRST_PERSON_PROMPT"), || {
+            // SAFETY: the title image is hash-identified and its threads have not started.
+            unsafe { larp_hle::firstperson::native::install(base, prompt) }
+        })
+    {
+        // SAFETY: the same idle, hash-identified image.
+        unsafe { larp_hle::firstperson::fov::install(blake3_hex, base) };
+        return;
+    }
     FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
     FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
     let f = &p.select;
@@ -2231,8 +2272,36 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
     } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            // SAFETY: same idle, hash-identified image as the selector above.
+            unsafe { larp_hle::firstperson::fov::install(blake3_hex, base) };
+        }
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    }
+}
+
+#[cfg(test)]
+mod first_person_prompt_tests {
+    use super::install_first_person_prompt;
+    use larp_hle::firstperson::native::InstallError;
+
+    #[test]
+    fn disabled_prompt_skips_native_install_and_uses_selector() {
+        assert!(!install_first_person_prompt(true, || panic!("native install must be skipped")));
+    }
+
+    #[test]
+    fn enabled_prompt_uses_selector_only_after_safe_failure() {
+        assert!(install_first_person_prompt(false, || Ok(())));
+        assert!(!install_first_person_prompt(false, || Err(InstallError {
+            message: "test".into(),
+            rolled_back: true,
+        })));
+        assert!(install_first_person_prompt(false, || Err(InstallError {
+            message: "test".into(),
+            rolled_back: false,
+        })));
     }
 }
 
@@ -2776,10 +2845,11 @@ mod backbuffer_budget_tests {
 
     #[test]
     fn budgets_at_16_10_hold_the_larger_ui_plane() {
-        // The output's two buffers and the UI plane's two at 3840x2400 (30x19 tiles of 64 KiB).
+        // The output's two buffers and the UI plane's two at 3840x2400 (30x19 tiles of 64 KiB);
+        // at that output the plane is 3878x2424 (31x19).
         assert_eq!(backbuffer_budget_for(2560, 1600, false), Some(0x0680_0000));
         assert_eq!(backbuffer_budget_for(1920, 1200, false), Some(0x05A0_0000));
-        assert_eq!(backbuffer_budget_for(3840, 2400, false), Some(0x0900_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2400, false), Some(0x0920_0000));
     }
 
     #[test]

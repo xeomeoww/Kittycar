@@ -144,8 +144,10 @@ const SWEEP_FRAMES: u64 = 4;
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
-/// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+/// count ([`met_since`], [`changes_in`]). A burst of more than this between
+/// two heap passes sends the pass over every slot (`crate::draw`), so it is
+/// kept large (24 bytes each).
+const LOG: usize = 32768;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -665,8 +667,10 @@ impl Drop for Live {
     }
 }
 
-/// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// Changes of the host copies buffer views find by address, and of placed
+/// textures: a count, and the last [`LOG`] ranges as (count after it,
+/// start, end). A batch ([`placed_textures_changed`]) is one count for all
+/// its ranges, and enters and leaves the log as a unit.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
@@ -677,7 +681,45 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
-    if end <= start {
+    invalidate((start < end).then_some((start, end)).into_iter());
+}
+
+/// A placed texture's lookup at `address` changed (`crate::resource`'s
+/// `object_changed`): the staged views there are made again.
+pub(crate) fn placed_texture_changed(address: u64) {
+    placed_textures_changed(&[address]);
+}
+
+/// [`placed_texture_changed`] for every address of a batch, told as one
+/// change (the pager's unmap evicts placed textures in batches:
+/// `crate::resource::PlacedEvicted`). From vodka v0.8.1.
+pub(crate) fn placed_textures_changed(addresses: &[u64]) {
+    invalidate(addresses.iter().filter_map(|&at| Some((at, at.checked_add(1)?))));
+}
+
+/// Appends one batch's ranges under count `seq`. Old batches leave whole:
+/// a cursor never sees only the tail of one ([`changes_in`]).
+fn record_changes(log: &mut VecDeque<(u64, u64, u64)>, seq: u64, ranges: impl Iterator<Item = (u64, u64)>) {
+    for (start, end) in ranges {
+        if log.len() == LOG {
+            let oldest = log[0].0;
+            if oldest == seq {
+                // One change exceeds the entire history. Conservatively
+                // report overlap everywhere until this count expires.
+                log.clear();
+                log.push_back((seq, 0, u64::MAX));
+                return;
+            }
+            while log.front().is_some_and(|c| c.0 == oldest) {
+                log.pop_front();
+            }
+        }
+        log.push_back((seq, start, end));
+    }
+}
+
+fn invalidate(ranges: impl Iterator<Item = (u64, u64)> + Clone) {
+    if ranges.clone().next().is_none() {
         return;
     }
     {
@@ -685,40 +727,41 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        record_changes(&mut log, seq, ranges.clone());
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
     // the log, [`take_kept`].)
     if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            if let Some(e) = entry_made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                    moved_now();
-                    count(N::Cleared);
+        for (start, end) in ranges.clone() {
+            let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
+                if let Some(e) = entry_made(i) {
+                    let key = e.key.load(Acquire);
+                    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+                        moved_now();
+                        count(N::Cleared);
+                    }
                 }
-            }
-        });
-        count_n(N::Looked, looked);
-        count_n(N::Searched, searched);
+            });
+            count_n(N::Looked, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The same for the entries of placed textures and mip handles.
     if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            if let Some(e) = PLACED_TABLE.made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                    moved_now();
-                    count(N::Cleared);
+        for (start, end) in ranges.clone() {
+            let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
+                if let Some(e) = PLACED_TABLE.made(i) {
+                    let key = e.key.load(Acquire);
+                    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+                        moved_now();
+                        count(N::Cleared);
+                    }
                 }
-            }
-        });
-        count_n(N::LookedPlaced, looked);
-        count_n(N::Searched, searched);
+            });
+            count_n(N::LookedPlaced, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The views kept by address whose range it meets: said on the view,
     // which answers no more ([`take_placed`] makes it again at its next
@@ -728,20 +771,25 @@ pub(crate) fn changed(start: u64, end: u64) {
     // (After the count, as above. Nothing is dropped here: the index lets
     // go of a view only where its map does.)
     if let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |_, kept| {
-            if !kept.met.swap(true, AcqRel) {
-                moved_now();
-                count(N::MetPlaced);
-            }
-        });
-        count_n(N::LookedPlaced, looked);
-        count_n(N::Searched, searched);
+        for (start, end) in ranges.clone() {
+            let (looked, searched) = ranged.meeting(start, end, |_, kept| {
+                if !kept.met.swap(true, AcqRel) {
+                    moved_now();
+                    count(N::MetPlaced);
+                }
+            });
+            count_n(N::LookedPlaced, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The views of per-frame memory it meets: their slots are their sets'
     // no more. None lies outside the memory the sets' views have lain in.
     // (Read after the count: a view made there meanwhile sees the change
     // in the log, [`FrameSet::add`].)
-    if FRAMED_FROM.load(SeqCst) >= end || FRAMED_TO.load(SeqCst) <= start {
+    let from = FRAMED_FROM.load(SeqCst);
+    let to = FRAMED_TO.load(SeqCst);
+    let ranges = ranges.filter(|&(start, end)| from < end && start < to);
+    if ranges.clone().next().is_none() {
         count(N::PastFrames);
         return;
     }
@@ -763,14 +811,13 @@ pub(crate) fn changed(start: u64, end: u64) {
         }
     }
     for set in stack_sets[..stack_len].iter().flatten().chain(&spill) {
-        if !set.filter.may_meet(start, end) {
+        if !ranges.clone().any(|(start, end)| set.filter.may_meet(start, end)) {
             continue;
         }
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
         count_n(N::LookedFramed, inner.ranges.len() as u64);
         for &(from, to, slot) in &inner.ranges {
-            if from < end
-                && start < to
+            if ranges.clone().any(|(start, end)| from < end && start < to)
                 && heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok()
             {
                 moved_now();
@@ -839,8 +886,22 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+    // Asked on the views' paths: a stamp more than `MET_LOOK` changes old is
+    // taken as met, as it was when the log kept only that many, so the log
+    // kept long for the heap pass (`changes_in`) is not walked here.
+    met_in(&log, stamp, (start, end))
 }
+
+fn met_in(log: &VecDeque<(u64, u64, u64)>, stamp: u64, (start, end): (u64, u64)) -> bool {
+    // More than `MET_LOOK` ranges newer than the stamp (a batch is one
+    // count for many ranges, so the ranges are counted, not the counts).
+    (log.len() > MET_LOOK && log[log.len() - MET_LOOK - 1].0 > stamp)
+        || log.front().is_some_and(|c| c.0 > stamp.saturating_add(1))
+        || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+}
+
+/// The most changes [`met_since`] looks back over.
+const MET_LOOK: usize = 4096;
 
 /// Hashes a record's two words; and the keys of the per-list maps
 /// (`crate::host::FastMap`): pointers, addresses and small numbers, each
@@ -2222,17 +2283,71 @@ impl Mine {
     }
 }
 
+/// Clears entry `e`'s published key if it still answers `generation`.
+fn clear_released_key(e: &Entry, generation: u32) {
+    let key = e.key.load(Acquire);
+    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+        moved_now();
+        count(N::Cleared);
+    }
+}
+
 /// The title released a resource whose views were table entries
 /// (`super::forget`): entry `i`'s view of `generation` answers no more.
-/// Called with the view table locked.
-pub(crate) fn forgot(i: u32, generation: u32) {
+/// Called with the view table locked; returns whether entry `i`'s page
+/// exists so the caller can retire any kept view after dropping `VIEWS`.
+pub(crate) fn forgot(i: u32, generation: u32) -> bool {
     count(N::Releases);
-    if let Some(e) = entry_made(i) {
-        let key = e.key.load(Acquire);
-        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-            moved_now();
-            count(N::Cleared);
-        }
+    let Some(e) = entry_made(i) else {
+        return false;
+    };
+    clear_released_key(e, generation);
+    true
+}
+
+/// Retires table entry `i`'s kept view for `generation` after `VIEWS` has
+/// been dropped. Rechecks `held`'s generation under `e.kept` so a reused
+/// slot of a newer generation is preserved, clears any key published
+/// between `VIEWS` unlock and `e.kept` acquisition before clearing `e.view`,
+/// and updates the page's live count.
+fn forgot_in(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    i: u32,
+    generation: u32,
+) -> Option<Ended> {
+    let (page, e) = table.made_with_page(i)?;
+    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    if (held.as_ref()?.key >> 32) as u32 != generation {
+        return None;
+    }
+    clear_released_key(e, generation);
+    e.used.store(0, Relaxed);
+    // Its key cleared, then its place: it answers no more, and ends.
+    e.view.store(std::ptr::null_mut(), Release);
+    let kept = held.take()?;
+    page.live.fetch_sub(1, AcqRel);
+    if kept.range.is_some()
+        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        ranged.remove(i);
+    }
+    Some(Ended::Kept(kept))
+}
+
+/// Retires any kept views for `(entry, generation)` pairs collected while
+/// `VIEWS` was held, batching them through [`retire_all`] once `VIEWS` has
+/// been dropped.
+pub(crate) fn retire_released(entries: &[(u32, u32)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let retired: Vec<Ended> = entries
+        .iter()
+        .filter_map(|&(i, generation)| forgot_in(&TABLE, &RANGED, i, generation))
+        .collect();
+    if !retired.is_empty() {
+        retire_all(retired);
     }
 }
 
@@ -2736,6 +2851,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_drops_whole_batches_and_bounds_range_checks() {
+        let mut log = VecDeque::new();
+        record_changes(&mut log, 1, [(1, 2), (3, 4)].into_iter());
+        record_changes(&mut log, 2, (0..LOG - 2).map(|_| (5, 6)));
+        record_changes(&mut log, 3, std::iter::once((7, 8)));
+        assert_eq!(log.front().unwrap().0, 2);
+        assert!(met_in(&log, 0, (1, 2)));
+        assert!(met_in(&log, 1, (9, 10)));
+        assert!(!met_in(&log, 2, (9, 10)));
+        record_changes(&mut log, 4, (0..=LOG).map(|_| (1, 2)));
+        assert!(met_in(&log, 3, (9, 10)));
+        assert!(!met_in(&log, 4, (9, 10)));
+    }
+
+    #[test]
+    fn a_batch_of_placed_textures_is_one_change_of_its_addresses() {
+        let addr = 0x7_0000_0000_u64;
+        placed_textures_changed(&[]);
+        let start = seq();
+        placed_textures_changed(&[addr, addr + 128, u64::MAX]);
+        let after = seq();
+        assert!(after > start);
+        if let Some(told) = changes_in(start, after) {
+            assert!(told.contains(&(addr, addr + 1)) && told.contains(&(addr + 128, addr + 129)));
+            assert!(told.iter().all(|&(a, b)| a < b));
+        }
+    }
+
+    #[test]
     fn range_filter_never_has_false_negatives_across_edges_and_wide_ranges() {
         let filter = RangeFilter::new();
         assert!(!filter.may_meet(0, u64::MAX));
@@ -2877,6 +3021,258 @@ mod tests {
             .count();
         assert_eq!(checked, n, "every iteration must race after stamp");
         assert_eq!(leaked, 0, "{leaked} of {checked} slots missed invalidation under concurrent record/changed");
+    }
+
+    fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
+        Arc::new(Kept {
+            staged: Staged {
+                slot: 0,
+                index: 0,
+                resource: None,
+                #[cfg(feature = "diagnostics")]
+                why: 0,
+            },
+            view: View::Shader(0, None),
+            key,
+            range,
+            stamp: 0,
+            met: AtomicBool::new(false),
+            resolved: None,
+            texture: None,
+            is_texture: false,
+            used: AtomicU64::new(0),
+        })
+    }
+
+    fn put_entry(
+        table: &Table,
+        ranged: &Mutex<Option<Ranged<u32, u32>>>,
+        idx: u32,
+        used: u64,
+        key_val: u64,
+        range: Option<(u64, u64)>,
+    ) {
+        let (page, e) = table.entry_with_page(idx).expect("valid page index");
+        e.used.store(used, Relaxed);
+        if let Some((a, b)) = range {
+            ranged
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Ranged::default)
+                .insert(idx, 1, a, b);
+        }
+        let kept = fake_kept(key_val, range);
+        // Write order matches `put_kept`: held entry, then `view`, then `key`.
+        let view_ptr = Arc::as_ptr(&kept).cast_mut();
+        if e.kept.lock().unwrap().replace(kept).is_none() {
+            page.live.fetch_add(1, AcqRel);
+        }
+        e.view.store(view_ptr, Release);
+        e.key.store(key_val, Release);
+    }
+
+    #[test]
+    fn forget_retires_a_changed_view_outside_views_lock_after_last_live_list() {
+        // Production table, range index, and list order are process globals.
+        const CHILD: &str = "TEST_LARP_FORGET_CHANGED_VIEW";
+        if std::env::var_os(CHILD).is_none() {
+            use std::io::Read;
+            use std::process::{Command, Stdio};
+            use std::time::{Duration, Instant};
+
+            fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+                std::thread::spawn(move || {
+                    let mut out = Vec::new();
+                    let _ = pipe.read_to_end(&mut out);
+                    out
+                })
+            }
+
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "descriptor::stage::tests::forget_retires_a_changed_view_outside_views_lock_after_last_live_list",
+                ])
+                .env(CHILD, "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("isolated GPU test subprocess started");
+            let read_stdout = drain_pipe(child.stdout.take().expect("piped child stdout"));
+            let read_stderr = drain_pipe(child.stderr.take().expect("piped child stderr"));
+            let timeout = Duration::from_secs(20);
+            let deadline = Instant::now() + timeout;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(Some(status)),
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Ok(None);
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(err);
+                    }
+                }
+            };
+            let stdout_bytes = read_stdout.join().unwrap_or_default();
+            let stderr_bytes = read_stderr.join().unwrap_or_default();
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            match status {
+                Ok(Some(status)) => assert!(
+                    status.success() && (stdout.contains("1 passed;") || stderr.contains("1 passed;")),
+                    "isolated GPU test subprocess failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                ),
+                Ok(None) => panic!(
+                    "isolated GPU test subprocess timed out after {}s\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                    timeout.as_secs()
+                ),
+                Err(err) => panic!(
+                    "waiting on isolated GPU test subprocess failed: {err}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                ),
+            }
+            return;
+        }
+
+        let token = Box::new(1u8);
+        let resource = std::ptr::from_ref(token.as_ref()) as usize;
+        let [idx, generation] = super::super::VIEWS.lock().unwrap().entry(View::Shader(resource, None));
+        let range = (0x2000, 0x2100);
+        let mut live = Live::default();
+        live.begin();
+        put_entry(&TABLE, &RANGED, idx, 1, u64::from(generation) << 32, Some(range));
+        let (page, e) = TABLE.made_with_page(idx).unwrap();
+        assert_eq!(page.live.load(Acquire), 1);
+        let held = Arc::downgrade(e.kept.lock().unwrap().as_ref().unwrap());
+
+        changed(range.0, range.1);
+        assert_eq!(e.key.load(Acquire), 0);
+        let old_count = super::super::ended_count();
+        std::thread::scope(|scope| {
+            let maker = e.kept.lock().unwrap();
+            let release = scope.spawn(|| super::super::forget(resource));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            // A concurrent maker holding `e.kept` must still be able to lock `VIEWS`
+            // while release retires the staged entry.
+            let table_unlocked = loop {
+                if super::super::ended_count() != old_count
+                    && let Ok(views) = super::super::VIEWS.try_lock()
+                {
+                    break views.list[idx as usize].1 != generation;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            drop(maker);
+            release.join().unwrap();
+            assert!(table_unlocked, "release held VIEWS while waiting for staged entry lock");
+        });
+
+        assert!(matches!(take_kept(idx, generation), Got::Gone));
+        assert!(e.view.load(Acquire).is_null(), "released view pointer must be cleared");
+        assert!(e.kept.lock().unwrap().is_none(), "released kept view must retire immediately, not wait for sweep");
+        assert_eq!(page.live.load(Acquire), 0, "page live count must return to zero on retirement");
+        assert!(!RANGED.lock().unwrap().as_ref().is_some_and(|r| r.by_id.contains_key(&idx)));
+        assert!(held.upgrade().is_some(), "kept view must remain alive while a list is live");
+        live.end();
+        assert!(held.upgrade().is_none(), "kept view must drop once the last live list ends");
+    }
+
+    #[test]
+    fn forgot_retires_the_kept_view_at_once_instead_of_waiting_for_sweep() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let idx = 7u32;
+        let generation = 3u32;
+        let key_val = u64::from(generation) << 32;
+        put_entry(&table, &ranged, idx, 10, key_val, Some((0x2000, 0x2100)));
+        let (page, e) = table.made_with_page(idx).expect("page just initialized");
+        assert_eq!(page.live.load(Acquire), 1);
+        assert!(!e.view.load(Acquire).is_null(), "put_entry must leave a view in place");
+
+        // Wrong generation leaves the entry, page live count, and range index intact.
+        assert!(forgot_in(&table, &ranged, idx, generation + 1).is_none());
+        assert_eq!(e.key.load(Acquire), key_val);
+        assert_eq!(e.used.load(Relaxed), 10);
+        assert_eq!(page.live.load(Acquire), 1);
+        assert!(!e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_some());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 1);
+
+        // Matching release retires the kept view immediately instead of waiting for sweep.
+        let ended = forgot_in(&table, &ranged, idx, generation)
+            .expect("matching generation should retire its kept view immediately");
+        assert!(matches!(ended, Ended::Kept(_)));
+        assert_eq!(e.key.load(Acquire), 0);
+        assert_eq!(e.used.load(Relaxed), 0);
+        assert_eq!(page.live.load(Acquire), 0);
+        assert!(e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_none());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
+
+        // Idempotent once already retired.
+        assert!(forgot_in(&table, &ranged, idx, generation).is_none());
+        assert_eq!(page.live.load(Acquire), 0);
+
+        // An entry whose published key was already cleared still retires its kept view.
+        let idx2 = 8u32;
+        put_entry(&table, &ranged, idx2, 12, key_val, Some((0x3000, 0x3100)));
+        let (page2, e2) = table.made_with_page(idx2).expect("page already initialized");
+        assert_eq!(page2.live.load(Acquire), 1);
+        e2.key.store(0, Release);
+        let ended2 = forgot_in(&table, &ranged, idx2, generation)
+            .expect("cleared key must still retire held kept view");
+        assert!(matches!(ended2, Ended::Kept(_)));
+        assert_eq!(e2.used.load(Relaxed), 0);
+        assert_eq!(page2.live.load(Acquire), 0);
+        assert!(e2.view.load(Acquire).is_null());
+        assert!(e2.kept.lock().unwrap().is_none());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
+    }
+
+    #[test]
+    fn forgot_preserves_reused_entry_of_newer_generation() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let idx = 9u32;
+        let old_gen = 3u32;
+        let new_gen = 4u32;
+        let new_key = u64::from(new_gen) << 32;
+        // Simulate slot `idx` already reused at `new_gen` before the stale `old_gen` retirement runs.
+        put_entry(&table, &ranged, idx, 25, new_key, Some((0x4000, 0x4100)));
+        let (page, e) = table.made_with_page(idx).expect("page just initialized");
+        assert_eq!(page.live.load(Acquire), 1);
+
+        assert!(forgot_in(&table, &ranged, idx, old_gen).is_none());
+        assert_eq!(e.key.load(Acquire), new_key, "newer generation key must stay published");
+        assert_eq!(e.used.load(Relaxed), 25, "newer generation used stamp must stay intact");
+        assert_eq!(page.live.load(Acquire), 1, "newer generation live count must stay intact");
+        assert!(!e.view.load(Acquire).is_null(), "newer generation view pointer must stay intact");
+        assert!(
+            e.kept.lock().unwrap().as_ref().is_some_and(|k| (k.key >> 32) as u32 == new_gen),
+            "newer generation kept view must remain installed"
+        );
+        assert!(
+            ranged.lock().unwrap().as_ref().is_some_and(|r| r.by_id.contains_key(&idx)),
+            "newer generation range entry must stay indexed"
+        );
+
+        // Positive control: retiring the newer generation itself clears and returns it.
+        let ended = forgot_in(&table, &ranged, idx, new_gen)
+            .expect("matching newer generation must retire");
+        assert!(matches!(ended, Ended::Kept(_)));
+        assert_eq!(e.key.load(Acquire), 0);
+        assert_eq!(e.used.load(Relaxed), 0);
+        assert_eq!(page.live.load(Acquire), 0);
+        assert!(e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_none());
+        assert!(!ranged.lock().unwrap().as_ref().is_some_and(|r| r.by_id.contains_key(&idx)));
     }
 
     #[test]

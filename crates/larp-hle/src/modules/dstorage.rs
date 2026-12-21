@@ -34,6 +34,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod retry;
 mod stats;
 mod store;
 
@@ -229,11 +230,34 @@ extern "system" fn create_queue(
     )
 }
 
+fn staging_override() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_STAGING_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb.clamp(16, 1024) << 20)
+    })
+}
+
+/// Machine-adaptive staging floor (bytes) so area-load decode bursts are not
+/// throttled to the console's 32 MiB limit on PCs with sufficient RAM.
+fn staging_floor(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(gb) if gb >= 20 => 128 << 20,
+        Some(gb) if gb >= 14 => 64 << 20,
+        Some(_) => STAGING,
+        None => 64 << 20,
+    }
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    tracing::debug!(size, "dstorage: staging buffer size");
+    let floor = staging_floor(total_ram_gib());
+    let effective = staging_override().unwrap_or_else(|| u64::from(size).max(floor));
+    tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = u64::from(size);
+        scheduler.lock().staging = effective;
     }
     S_OK
 }
@@ -472,32 +496,37 @@ fn total_ram_gib() -> Option<u64> {
     None
 }
 
-/// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
+/// Physical-RAM worker tiers for DirectStorage decompression workers.
 ///
 /// Unset `LARP_DSTORAGE_WORKERS` shares system RAM with concurrent host
-/// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
-/// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
-/// default, plus per-worker decode allocations and thread stacks). Bounding
-/// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
-/// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
-/// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
-/// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
-/// on high-core-count, 16–32 GiB PCs while workers run at
+/// D3D12 pipeline compilation and DirectStorage staging. Bounding default
+/// decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB, 6 at <=24 GiB,
+/// 8 above or if unknown; `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30`
+/// down, so 16/24/32/64 GiB hosts typically report 15/23/31/63 GiB) and
+/// `cpu_cap` (clamped at 4 below 10 logical threads, half at 10–11, 8 at 12+) keeps decode concurrency
+/// responsive without oversubscribing memory or CPU while workers run at
 /// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
 /// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
-        Some(gb) if gb <= 32 => 12,
-        Some(gb) if gb <= 64 => 16,
-        Some(_) => 24,
+        Some(_) => 8,
         None => 8,
     }
 }
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
-    parallelism.max(1).min(memory_cap(ram_gib))
+    // Cap default workers at 8 on 12+ logical threads (avoiding 12/16/24-worker
+    // contention during area loads) while scaling down on smaller CPUs/RAM.
+    let cpu_cap = if parallelism >= 12 {
+        8
+    } else if parallelism >= 8 {
+        (parallelism / 2).max(4)
+    } else {
+        parallelism.clamp(1, 4)
+    };
+    cpu_cap.min(memory_cap(ram_gib))
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -513,7 +542,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: STAGING,
+                    staging: staging_override().unwrap_or_else(|| staging_floor(total_ram_gib())),
                     starved: false,
                     blocked: None,
                     clock: [0; 4],
@@ -629,6 +658,45 @@ fn work(scheduler: &'static Scheduler) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        // The read is finished and published; before the next one the worker
+        // leaves the processors to the translators a submission waits for
+        // (`LARP_DSTORAGE_YIELD_MS`, off by default).
+        if yield_cap_ms() != 0 && larp_gpu::list::translators_awaited() {
+            drop(lanes);
+            yield_to_translators();
+            lanes = scheduler.lock();
+        }
+    }
+}
+
+// Ported code: VIctory Bogdy V2.4 (ByBogdy/victory-bogdy engine/v1 d38b4ba2,
+// `crates/bogdy-hle/src/modules/dstorage.rs`, GPL-3.0), adapted and renamed;
+// its scheduling credits the recompdev fork.
+
+/// `LARP_DSTORAGE_YIELD_MS=N` (unset or 0: off; 20 at most): after each read,
+/// a decompression worker waits (in 0.25 ms steps, at most N ms) while a
+/// title thread is blocked on list translators, so the workers do not share
+/// the processors with the threads the frame waits for. Reads are only
+/// delayed, never dropped or reordered. (VIctory Bogdy runs AMD with 4.)
+fn yield_cap_ms() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let ms = yield_ms_for(std::env::var("LARP_DSTORAGE_YIELD_MS").ok().as_deref());
+        if ms != 0 {
+            tracing::info!(ms, "dstorage: workers yield to the list translators while a submission waits (LARP_DSTORAGE_YIELD_MS)");
+        }
+        ms
+    })
+}
+
+fn yield_ms_for(asked: Option<&str>) -> u64 {
+    asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(20)
+}
+
+fn yield_to_translators() {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(yield_cap_ms());
+    while larp_gpu::list::translators_awaited() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_micros(250));
     }
 }
 
@@ -1296,7 +1364,15 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        // A plain file read that does not inflate is read again past the
+        // file cache before the request fails (`retry`). A failed retry
+        // keeps the first decoder's result.
+        None => inflate(source, out).or_else(|hr| {
+            retry::recover(request, source, out).map_err(|why| {
+                tracing::debug!(why, "dstorage: archive retry did not recover the record");
+                fail(request, hr, "zlib")
+            })
+        }),
     }
 }
 
@@ -1582,6 +1658,14 @@ mod queue_tests {
     use super::*;
 
     #[test]
+    fn yield_switch_is_off_by_default_and_capped() {
+        assert_eq!(yield_ms_for(None), 0);
+        assert_eq!(yield_ms_for(Some("no")), 0);
+        assert_eq!(yield_ms_for(Some(" 4 ")), 4);
+        assert_eq!(yield_ms_for(Some("500")), 20);
+    }
+
+    #[test]
     fn reads_refused_for_want_of_a_resource_are_tried_again() {
         assert!(transient(&std::io::Error::from_raw_os_error(1450)));
         assert!(transient(&std::io::Error::from_raw_os_error(1455)));
@@ -1612,17 +1696,22 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(17), 16), 6);
         assert_eq!(dstorage_workers_for(Some(23), 16), 6);
         assert_eq!(dstorage_workers_for(Some(24), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(31), 24), 12);
-        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(33), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(63), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(65), 32), 24);
-        assert_eq!(dstorage_workers_for(Some(128), 32), 24);
+        assert_eq!(dstorage_workers_for(Some(25), 16), 8);
+        assert_eq!(dstorage_workers_for(Some(31), 24), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 16), 8);
+        assert_eq!(dstorage_workers_for(Some(63), 32), 8);
+        assert_eq!(dstorage_workers_for(Some(128), 32), 8);
         assert_eq!(dstorage_workers_for(None, 12), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 10), 5);
+        assert_eq!(dstorage_workers_for(Some(32), 8), 4);
+        assert_eq!(dstorage_workers_for(Some(32), 7), 4);
+        assert_eq!(dstorage_workers_for(Some(32), 6), 4);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+
+        assert_eq!(staging_floor(Some(8)), 32 << 20);
+        assert_eq!(staging_floor(Some(15)), 64 << 20);
+        assert_eq!(staging_floor(Some(31)), 128 << 20);
     }
 
     fn test_lanes(staging: u64) -> Lanes {

@@ -327,25 +327,25 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "MoveDown", aliases: &[], label: "Back / Brake (LS Down)", about: "Move backward on foot, brake/reverse in vehicles when KeyboardDriving=1.", default_text: "S" },
     ControlMeta { key: "MoveLeft", aliases: &[], label: "Strafe / Steer Left", about: "Left stick left.", default_text: "A" },
     ControlMeta { key: "MoveRight", aliases: &[], label: "Strafe / Steer Right", about: "Left stick right.", default_text: "D" },
-    ControlMeta { key: "Sprint", aliases: &[], label: "Auto-Sprint (Optional)", about: "Optional dedicated sprint key while moving (uses SprintMode: tap/holda/click/hold). Default none since A = Shift, Enter.", default_text: "none" },
+    ControlMeta { key: "Sprint", aliases: &[], label: "Auto-Sprint (Optional)", about: "Optional dedicated sprint key while moving (uses SprintMode: tap/holda/click/hold). Default none since A = Shift sprints on Classic.", default_text: "none" },
     ControlMeta { key: "RT", aliases: &[], label: "Shoot / Right Trigger", about: "Right trigger (shoot on foot, throttle up in aircraft).", default_text: "Mouse1" },
     ControlMeta { key: "LT", aliases: &[], label: "Aim / Left Trigger", about: "Left trigger (aim on foot, throttle down in aircraft).", default_text: "Mouse2" },
-    ControlMeta { key: "A", aliases: &[], label: "Sprint / Confirm (A)", about: "Xbox A button: sprint/run, swim faster, confirm in menus (Shift + Enter by default).", default_text: "Shift, Enter" },
-    ControlMeta { key: "B", aliases: &[], label: "Reload / Cancel (B)", about: "Xbox B button (reload, cancel/back).", default_text: "R, Backspace" },
-    ControlMeta { key: "X", aliases: &[], label: "Jump / Melee (X)", about: "Xbox X button (jump, climb, boat jump, Auto Drive, Camera 1/2/3 on Hold Down, drive-by weapon switch).", default_text: "Space, X" },
+    ControlMeta { key: "A", aliases: &[], label: "Sprint / Confirm (A)", about: "Xbox A button: sprint/run on Classic, confirm in menus (Shift + Enter by default).", default_text: "Shift, Enter" },
+    ControlMeta { key: "B", aliases: &[], label: "Reload / Cancel (B)", about: "Xbox B button: reload on Classic, cancel/back in menus (R + Backspace by default).", default_text: "R, Backspace" },
+    ControlMeta { key: "X", aliases: &[], label: "Jump / Melee (X)", about: "Xbox X button: jump/climb on Classic, boat jump, Auto Drive, drive-by weapon switch (Space + X by default).", default_text: "Space, X" },
     ControlMeta { key: "Y", aliases: &[], label: "Enter / Exit Vehicle (Y)", about: "Xbox Y button.", default_text: "F" },
     ControlMeta { key: "LB", aliases: &[], label: "Weapon Wheel / Loadout (LB)", about: "Xbox Left Bumper.", default_text: "Tab" },
     ControlMeta { key: "RB", aliases: &[], label: "Cover / Car Fire (RB)", about: "Xbox Right Bumper.", default_text: "Q, Mouse5" },
-    ControlMeta { key: "LS", aliases: &[], label: "Crouch / Horn (LS)", about: "Xbox Left Stick click (crouch on foot, horn in vehicles, gear in aircraft).", default_text: "Ctrl" },
+    ControlMeta { key: "LS", aliases: &[], label: "Crouch / Horn (LS)", about: "Xbox Left Stick click (crouch on foot on Classic, horn in vehicles, gear in aircraft; default Ctrl).", default_text: "Ctrl" },
     ControlMeta { key: "RS", aliases: &[], label: "Look Behind (RS)", about: "Xbox Right Stick click.", default_text: "C, Mouse3" },
     ControlMeta { key: "Focus", aliases: &[], label: "Focus / Special (LS+RS)", about: "1-button LS + RS press simultaneously.", default_text: "CapsLock, Mouse4" },
     ControlMeta { key: "Menu", aliases: &[], label: "Pause / Menu (Start)", about: "Open pause menu.", default_text: "Esc" },
-    ControlMeta { key: "View", aliases: &[], label: "Camera / Map (View)", about: "Cycle camera distance or open map in aircraft.", default_text: "V" },
+    ControlMeta { key: "View", aliases: &[], label: "Camera / Map (View)", about: "Cycle camera distance or open map (V + M by default).", default_text: "V, M" },
     ControlMeta { key: "DpadUp", aliases: &[], label: "D-Pad Up (Phone)", about: "D-Pad Up / Cellphone.", default_text: "Up" },
     ControlMeta { key: "DpadDown", aliases: &[], label: "D-Pad Down", about: "D-Pad Down / Quick Navigation.", default_text: "Down" },
     ControlMeta { key: "DpadLeft", aliases: &[], label: "D-Pad Left", about: "D-Pad Left / Vehicle Menu.", default_text: "Left" },
     ControlMeta { key: "DpadRight", aliases: &[], label: "D-Pad Right / Interact", about: "D-Pad Right / Context Interact / Partner Menu.", default_text: "E, Right" },
-    ControlMeta { key: "Handbrake", aliases: &[], label: "Driving Handbrake (A)", about: "Land-vehicle handbrake when KeyboardDriving=1 (boats keep Space=X to jump).", default_text: "Space" },
+    ControlMeta { key: "Handbrake", aliases: &[], label: "Driving Handbrake (A)", about: "Land-vehicle handbrake when KeyboardDriving=1 (boats keep Space as jump).", default_text: "Space" },
     ControlMeta { key: "AircraftYawLeft", aliases: &["aircraft_yaw_left", "YawLeft"], label: "Aircraft Yaw Left (X)", about: "Yaw left in aircraft when KeyboardDriving=1 (Space fires RB when Q is yaw).", default_text: "Q" },
     ControlMeta { key: "AircraftYawRight", aliases: &["aircraft_yaw_right", "YawRight"], label: "Aircraft Yaw Right (B)", about: "Yaw right in aircraft when KeyboardDriving=1 (default E; Delete disables).", default_text: "E" },
     ControlMeta { key: "Headlights", aliases: &["headlights"], label: "Vehicle Headlights (Native)", about: "Native PC headlights toggle in cars without ducking (requires NativeActions=1).", default_text: "H" },
@@ -362,6 +362,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
 
 const DEFAULT_BINDINGS_INI: &str = "\
 # Edit while the game is closed, or live via F10 -> Controls.
+# Default: Classic style (Classic controller scheme: A = Sprint, X = Jump, LS = Crouch, B = Reload).
 # Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity
 Sensitivity = 0.135
 NativeAim = 1
@@ -400,7 +401,62 @@ RB = Q, Mouse5
 LS = Ctrl
 RS = C, Mouse3
 Menu = Esc
-View = V
+View = V, M
+DpadUp = Up
+DpadDown = Down
+DpadLeft = Left
+DpadRight = E, Right
+LookUp = I
+LookDown = K
+LookLeft = J
+LookRight = L
+";
+
+/// Standard preset matching the game's in-game Default controller scheme
+/// (LS = Sprint, A = Jump, B = Crouch, X = Reload).
+#[cfg(test)]
+const STANDARD_BINDINGS_INI: &str = "\
+# Edit while the game is closed, or live via F10 -> Controls.
+# Matches the game's Default (Standard) in-game controller scheme.
+# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity
+Sensitivity = 0.135
+NativeAim = 1
+AimSensitivity = 0.0015
+InvertY = 0
+MenuMouse = 1
+Prompts = auto
+KeyboardDriving = 1
+VehicleAutoCenter = auto
+NativeActions = 1
+WheelWeaponSwitch = 1
+Headlights = H
+QuickThrow = G
+SwitchShoulder = X
+Dive = Ctrl
+VehicleAim = Mouse2
+Handbrake = Space
+AircraftYawLeft = Q
+AircraftYawRight = E
+Focus = CapsLock, Mouse4
+RightStickMouse = Alt
+MoveUp = W
+MoveDown = S
+MoveLeft = A
+MoveRight = D
+Sprint = none
+SprintMode = hold
+RT = Mouse1
+LT = Mouse2
+A = Space, Enter
+B = Ctrl, Backspace
+X = R, X
+Y = F
+LB = Tab
+RB = Q, Mouse5
+LS = Shift
+RS = C, Mouse3
+Menu = Esc
+View = V, M
 DpadUp = Up
 DpadDown = Down
 DpadLeft = Left
@@ -713,24 +769,36 @@ fn parse(file: &str) -> Result<Bindings, String> {
             b.native_actions.wheel_weapon_switch = flag(input).ok_or_else(err)?;
             continue;
         }
+        let parse_single_key = |input: &str| -> Result<u8, String> {
+            if is_unbound(input) {
+                return Ok(0);
+            }
+            for part in input.split(',') {
+                if is_unbound(part) {
+                    continue;
+                }
+                return key(part).ok_or_else(err);
+            }
+            Ok(0)
+        };
         if out.eq_ignore_ascii_case("Headlights") || out.eq_ignore_ascii_case("headlights") {
-            b.native_actions.headlights = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.headlights = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("QuickThrow") || out.eq_ignore_ascii_case("quick_throw") {
-            b.native_actions.quick_throw = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.quick_throw = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("SwitchShoulder") || out.eq_ignore_ascii_case("switch_shoulder") {
-            b.native_actions.switch_shoulder = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.switch_shoulder = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("Dive") || out.eq_ignore_ascii_case("dive") {
-            b.native_actions.dive = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.dive = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("VehicleAim") || out.eq_ignore_ascii_case("vehicle_aim") {
-            b.native_actions.vehicle_aim = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.vehicle_aim = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("Focus") {
@@ -745,25 +813,25 @@ fn parse(file: &str) -> Result<Bindings, String> {
             continue;
         }
         if out.eq_ignore_ascii_case("Handbrake") {
-            b.handbrake = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.handbrake = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("AircraftYawLeft")
             || out.eq_ignore_ascii_case("aircraft_yaw_left")
             || out.eq_ignore_ascii_case("YawLeft")
         {
-            b.aircraft_yaw_left = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.aircraft_yaw_left = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("AircraftYawRight")
             || out.eq_ignore_ascii_case("aircraft_yaw_right")
             || out.eq_ignore_ascii_case("YawRight")
         {
-            b.aircraft_yaw_right = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.aircraft_yaw_right = parse_single_key(input)?;
             continue;
         }
         if out.eq_ignore_ascii_case("RightStickMouse") || out.eq_ignore_ascii_case("right_stick_mouse") {
-            b.right_stick_mouse = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.right_stick_mouse = parse_single_key(input)?;
             continue;
         }
         let target_is_sprint = out.eq_ignore_ascii_case("Sprint");
@@ -1198,6 +1266,54 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
     save_atomic(&path, &text).map(|()| path).map_err(|e| e.to_string())
 }
 
+/// Switches only the on-foot layout keys (`A`, `B`, `X`, `LS`, `View`, `Sprint`,
+/// `SprintMode`) to match either the game's Default (Standard) or Classic scheme,
+/// preserving sensitivity, toggles, and all other custom bindings.
+fn apply_layout_preset_to_text(raw: &str, classic: bool) -> String {
+    let pairs: &[(&str, &str)] = if classic {
+        &[
+            ("A", "Shift, Enter"),
+            ("B", "R, Backspace"),
+            ("X", "Space, X"),
+            ("LS", "Ctrl"),
+            ("View", "V, M"),
+            ("Sprint", "none"),
+            ("SprintMode", "tap"),
+        ]
+    } else {
+        &[
+            ("A", "Space, Enter"),
+            ("B", "Ctrl, Backspace"),
+            ("X", "R, X"),
+            ("LS", "Shift"),
+            ("View", "V, M"),
+            ("Sprint", "none"),
+            ("SprintMode", "hold"),
+        ]
+    };
+    let mut text = raw.to_owned();
+    for &(k, v) in pairs {
+        text = upsert_ini_key(&text, k, &[], v);
+    }
+    text
+}
+
+pub(crate) fn apply_layout_preset(classic: bool) -> Result<PathBuf, String> {
+    let Some(lock) = store() else {
+        return Err("bindings.ini not active".to_owned());
+    };
+    let (path, text) = {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let next_text = apply_layout_preset_to_text(&guard.raw_text, classic);
+        let next_bindings = parse(&next_text)?;
+        sync_live(&next_bindings);
+        guard.raw_text = next_text.clone();
+        guard.bindings = Arc::new(next_bindings);
+        (guard.path.clone(), next_text)
+    };
+    save_atomic(&path, &text).map(|()| path).map_err(|e| e.to_string())
+}
+
 /// The cursor is hidden: mouse and keyboard on, F10 closed, not unlocked via F6,
 /// and the cursor held at the window's centre for the look.
 pub(crate) fn hides_cursor() -> bool {
@@ -1334,7 +1450,7 @@ fn eval_pad(
     mouse_stick: [f32; 2],
 ) -> PadState {
     let in_world = ui == UiMode::None;
-    // Holding D-Pad Down opens GTA VI's Quick Navigation / Camera overlay
+    // Holding D-Pad Down opens the game's Quick Navigation / Camera overlay
     // (`CINEMATIC [Esc]`, `MARKERS [Tab][Q]`, `CAMERA 1/2/3 [Space]`); yield
     // Space handbrake and aircraft yaw/shoot overrides so overlay buttons work
     // natively in cars and aircraft while keeping W/S/A/D driving intact.
@@ -1352,10 +1468,10 @@ fn eval_pad(
         && b.buttons.iter().any(|&(vk, bit)| {
             bit == RIGHT_SHOULDER && vk != 0 && (vk == yaw_left_vk || vk == yaw_right_vk)
         });
-    let space_is_only_x = b.buttons.iter().any(|&(vk, bit)| vk == 0x20 && bit == X)
-        && !b.buttons.iter().any(|&(vk, bit)| vk == 0x20 && bit != X);
+    let space_is_jump = b.buttons.iter().any(|&(vk, bit)| vk == 0x20 && (bit == X || bit == A))
+        && !b.buttons.iter().any(|&(vk, bit)| vk == 0x20 && bit != X && bit != A);
     let shoot_fallback_vk =
-        if yaw_stole_rb && space_is_only_x && yaw_left_vk != 0x20 && yaw_right_vk != 0x20 {
+        if yaw_stole_rb && space_is_jump && yaw_left_vk != 0x20 && yaw_right_vk != 0x20 {
             0x20
         } else {
             0
@@ -1679,10 +1795,10 @@ const SPRINT_TAP_OFF: Duration = Duration::from_millis(90);
 /// How the optional dedicated `Sprint` key behaves while moving (`SprintMode` in bindings.ini).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SprintMode {
-    /// A tapped over and over while moving (GTA Standard layout full sprint).
+    /// A tapped over and over while moving (Standard layout full sprint).
     #[default]
     TapA,
-    /// A held while moving (GTA Standard layout jog / Hold-to-Sprint).
+    /// A held while moving (Standard layout jog / Hold-to-Sprint).
     HoldA,
     /// Left stick clicked once as the player starts moving (Standard FPS preset; crouches on default layout).
     Click,
@@ -1753,6 +1869,36 @@ fn lock_sprint() -> MutexGuard<'static, Sprint> {
     SPRINT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The settings menu's share of the window's messages
+/// (`crate::settings::pointer`), with or without bindings: while F10 is
+/// open the arrow shows over the client area, and the left button, the
+/// moves and the wheel are the menu's, not the title's. A gesture under
+/// way ends with the focus. A rebind still hears every button first.
+fn settings_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    use crate::settings::pointer;
+    if matches!(message, wm::WM_KILLFOCUS | wm::WM_CANCELMODE | wm::WM_CAPTURECHANGED)
+        || (message == wm::WM_ACTIVATE && wparam & 0xffff == 0)
+        || (message == wm::WM_ACTIVATEAPP && wparam == 0)
+    {
+        pointer::cancel();
+    }
+    if !MENU_OPEN.load(Relaxed) || REBIND_CAPTURING.load(Acquire) {
+        return None;
+    }
+    match message {
+        wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
+            // SAFETY: plain Win32 calls on the window's thread; a system cursor.
+            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+            Some(1)
+        }
+        wm::WM_MOUSEMOVE | wm::WM_MOUSEWHEEL | wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_LBUTTONDBLCLK => {
+            pointer::window_message(hwnd, message, wparam, lparam);
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
 /// The mouse was the menus' at the last poll.
 static UI_WAS_ON: AtomicBool = AtomicBool::new(false);
 /// Mouse buttons held since a menu let the mouse go: ignored until let go.
@@ -1763,6 +1909,9 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    if let Some(handled) = settings_message(hwnd, message, wparam, lparam) {
+        return Some(handled);
+    }
     if !enabled() {
         return None;
     }
@@ -2063,13 +2212,25 @@ mod tests {
         let bound = bound_keys_of(&parsed);
         let keys_of = |c: C| bound.iter().find(|(k, _)| *k == c).map(|(_, v)| v.clone()).unwrap_or_default();
         assert_eq!(keys_of(C::A), vec![16, 13], "A prompts show Shift first, then Enter");
+        assert_eq!(keys_of(C::B), vec![b'R', 8], "B prompts show R first, then Backspace");
         assert_eq!(keys_of(C::X), vec![32, b'X']);
         assert_eq!(keys_of(C::Y), vec![b'F']);
+        assert_eq!(keys_of(C::LeftStick), vec![17], "LS prompts show Ctrl for the Classic crouch");
+        assert_eq!(keys_of(C::View), vec![b'V', b'M'], "View prompts include both V and M");
         assert_eq!(keys_of(C::RightTrigger), vec![1]);
         assert_eq!(keys_of(C::LeftTrigger), vec![2]);
         assert_eq!(keys_of(C::LeftStickUp), vec![b'W']);
         assert_eq!(keys_of(C::Right), vec![b'E', 39]);
         assert!(keys_of(C::RightStickUp).is_empty());
+
+        // Standard preset also parses cleanly with Standard mappings + View = V, M.
+        let standard = parse(STANDARD_BINDINGS_INI).expect("standard preset parses");
+        let standard_bound = bound_keys_of(&standard);
+        let standard_of = |c: C| standard_bound.iter().find(|(k, _)| *k == c).map(|(_, v)| v.clone()).unwrap_or_default();
+        assert_eq!(standard_of(C::A), vec![32, 13]);
+        assert_eq!(standard_of(C::X), vec![b'R', b'X']);
+        assert_eq!(standard_of(C::LeftStick), vec![16]);
+        assert_eq!(standard_of(C::View), vec![b'V', b'M']);
 
         // Dedicated Sprint key in tap/holda mode also surfaces Shift on A prompts; click/hold (LS) does not.
         let tap_sprint = parse("Sprint = Shift\nSprintMode = tap\nA = Enter\n").expect("tap sprint parses");
@@ -2210,7 +2371,7 @@ mod tests {
         assert_eq!(aim_x.left_trigger, 1.0);
         assert_eq!(aim_x.buttons & X, 0, "X must not send Xbox X while aiming on foot");
 
-        // Aiming on foot (Mouse2 + Space): Space still sends Xbox X (combat roll / jump).
+        // Aiming on foot (Mouse2 + Space): Space still sends Xbox X (combat roll / jump on the Classic default).
         let aim_space = eval_pad(
             &b,
             |vk| vk == 2 || vk == 0x20,
@@ -2266,5 +2427,77 @@ mod tests {
             .find(|(k, _)| *k == larp_core::pad::PadControl::A)
             .map(|(_, v)| v)
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn apply_layout_preset_preserves_custom_settings() {
+        let custom = "AimSensitivity = 0.0042\nInvertY = 1\nY = G\nA = Shift, Enter\nLS = Ctrl\n";
+        let standard = apply_layout_preset_to_text(custom, false);
+        let parsed_std = parse(&standard).expect("standard preset parses");
+        assert_eq!(parsed_std.aim.sensitivity, Some(0.0042));
+        assert!(parsed_std.aim.invert_y);
+        assert!(parsed_std.buttons.contains(&(b'G', Y)));
+        assert!(parsed_std.buttons.contains(&(0x20, A)));
+        assert!(parsed_std.buttons.contains(&(0x10, LEFT_STICK)));
+        assert!(parsed_std.buttons.contains(&(b'M', VIEW)));
+
+        let classic = apply_layout_preset_to_text(&standard, true);
+        let parsed_cls = parse(&classic).expect("classic preset parses");
+        assert_eq!(parsed_cls.aim.sensitivity, Some(0.0042));
+        assert!(parsed_cls.aim.invert_y);
+        assert!(parsed_cls.buttons.contains(&(b'G', Y)));
+        assert!(parsed_cls.buttons.contains(&(0x10, A)));
+        assert!(parsed_cls.buttons.contains(&(0x20, X)));
+        assert!(parsed_cls.buttons.contains(&(0x11, LEFT_STICK)));
+    }
+
+    #[test]
+    fn default_bindings_vehicle_boat_and_aircraft_fallbacks() {
+        let b = parse(DEFAULT_BINDINGS_INI).expect("default bindings parse");
+        // Car driver: Space -> Handbrake (A), Shift/Ctrl -> lean (not LS/B).
+        let car_hb = eval_pad(
+            &b,
+            |vk| vk == 0x20,
+            &[ks(0x20)],
+            Seat::Driver,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+        );
+        assert_eq!(car_hb.buttons & A, A);
+
+        // Boat driver: Space sends X (jump on Classic scheme).
+        let boat_jump = eval_pad(
+            &b,
+            |vk| vk == 0x20,
+            &[ks(0x20)],
+            Seat::BoatDriver,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+        );
+        assert_eq!(boat_jump.buttons & X, X);
+
+        // Aircraft pilot: Q steals RB for yaw, so Space falls back to RB even though Space is on A.
+        let air_shoot = eval_pad(
+            &b,
+            |vk| vk == 0x20,
+            &[ks(0x20)],
+            Seat::AircraftPilot,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+        );
+        assert_eq!(air_shoot.buttons & RIGHT_SHOULDER, RIGHT_SHOULDER);
+        assert_eq!(air_shoot.buttons & A, 0);
     }
 }

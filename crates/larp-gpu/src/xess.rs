@@ -316,6 +316,7 @@ unsafe extern "C" fn log(message: *const std::ffi::c_char, level: i32) {
 fn preset(ratio: f32) -> (i32, &'static str) {
     match ratio {
         r if r <= 1.01 => (106, "native anti-aliasing"),
+        r if r <= 1.35 => (105, "ultra quality plus"),
         r if r <= 1.51 => (104, "ultra quality"),
         r if r <= 1.71 => (103, "quality"),
         r if r <= 2.01 => (102, "balanced"),
@@ -465,13 +466,44 @@ pub(crate) struct Dispatch {
     pub depth: This,
     pub vectors: This,
     pub exposure: This,
+    /// The legacy state the title states it in, as [`Dispatch::output_state`].
+    pub exposure_state: u32,
+    pub reactive: This,
     pub output: This,
+    pub output_state: u32,
     pub jitter: [f32; 2],
     pub vectors_scale: [f32; 2],
     pub render: [u32; 2],
     pub upscale: [u32; 2],
     pub pre_exposure: f32,
     pub reset: bool,
+}
+
+/// What neural rendering ([`crate::nr`]) is given of a dispatch, for the
+/// title's create flags and the host's resources.
+fn network_inputs(
+    ffx_flags: u32,
+    d: &Dispatch,
+    output: *mut c_void,
+    depth: *mut c_void,
+    vectors: *mut c_void,
+    exposure: *mut c_void,
+) -> crate::nr::Inputs {
+    crate::nr::Inputs {
+        output,
+        depth,
+        vectors,
+        exposure,
+        render: d.render,
+        upscale: d.upscale,
+        vectors_scale: d.vectors_scale,
+        pre_exposure: d.pre_exposure,
+        reset: d.reset,
+        hdr: ffx_flags & FFX_HDR != 0,
+        auto_exposure: ffx_flags & FFX_AUTO_EXPOSURE != 0,
+        depth_inverted: ffx_flags & FFX_DEPTH_INVERTED != 0,
+        vectors_at_output: ffx_flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+    }
 }
 
 /// The jitter as passed: the title's, or flipped (`LARP_XESS_JITTER=negate`).
@@ -532,6 +564,13 @@ pub(crate) fn dispatch(
         return Err(());
     };
     let exposure = crate::dlss::input_resource(list, d.exposure);
+    let reactive = crate::dlss::input_resource(list, d.reactive);
+    let hdr = ctx.flags & FFX_HDR != 0;
+    let sharpen_src = crate::sharpen::prepare_dlss_target(output.as_raw(), hdr);
+    let xess_out = sharpen_src.as_ref().map_or(output.as_raw(), |(r, _, _)| {
+        list.keep(r);
+        r.as_raw()
+    });
     let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
     let flags = match s.initialised {
         Some(flags) => flags,
@@ -614,8 +653,8 @@ pub(crate) fn dispatch(
         velocity: vectors.as_raw(),
         depth: depth.as_raw(),
         exposure_scale: exposure_texture,
-        responsive_mask: std::ptr::null_mut(),
-        output: output.as_raw(),
+        responsive_mask: reactive.map_or(std::ptr::null_mut(), Interface::as_raw),
+        output: xess_out,
         jitter,
         exposure: 1.0,
         reset_history: u32::from(d.reset || !s.evaluated),
@@ -641,6 +680,26 @@ pub(crate) fn dispatch(
     if result < SUCCESS {
         once_failed("executing", result);
         return Err(());
+    }
+    if let Some((src, strength, mode)) = sharpen_src {
+        crate::sharpen::record_from(list, state, &src, output.as_raw(), hdr, strength, mode);
+    }
+    // On the sharpened picture, as after FSR, which sharpens its own.
+    let recorded = crate::nr::after_upscaler(
+        list,
+        crate::nr::Named { resource: d.output, state: d.output_state },
+        crate::nr::Named { resource: d.exposure, state: d.exposure_state },
+        network_inputs(
+            ctx.flags,
+            d,
+            output.as_raw(),
+            depth.as_raw(),
+            vectors.as_raw(),
+            exposure.map_or(std::ptr::null_mut(), Interface::as_raw),
+        ),
+    );
+    if recorded {
+        state.after_foreign(list);
     }
     runtime.state.lock().unwrap_or_else(|e| e.into_inner()).evaluated = true;
     EVALUATED.fetch_add(1, Relaxed);
@@ -670,6 +729,7 @@ mod tests {
     #[test]
     fn presets_hold_the_title_ratios() {
         assert_eq!(preset(1.0).0, 106);
+        assert_eq!(preset(1.0 / 0.77).0, 105); // ultra quality (0.77 -> 1.30x)
         assert_eq!(preset(1.5).0, 104); // quality, 2/3
         assert_eq!(preset(1.0 / 0.58).0, 102); // balanced
         assert_eq!(preset(2.0).0, 102); // performance, 1/2
@@ -682,5 +742,35 @@ mod tests {
         assert_eq!(init_flags(0x29, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
         assert_eq!(init_flags(0x29, true), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
         assert_eq!(init_flags(FFX_DEPTH_INVERTED, true), LDR_INPUT_COLOR | INVERTED_DEPTH | EXPOSURE_SCALE_TEXTURE);
+    }
+
+    #[test]
+    fn the_network_is_told_what_the_title_states() {
+        let at = |n: usize| n as *mut c_void;
+        let title = |n: usize| n as This;
+        let d = Dispatch {
+            color: title(1),
+            depth: title(2),
+            vectors: title(3),
+            exposure: title(4),
+            exposure_state: 0x40,
+            reactive: title(5),
+            output: title(6),
+            output_state: 0x8,
+            jitter: [0.25, -0.25],
+            vectors_scale: [1280.0, 720.0],
+            render: [1280, 720],
+            upscale: [1920, 1080],
+            pre_exposure: 2.0,
+            reset: true,
+        };
+        // The title's 0x29: HDR, inverted depth, auto exposure.
+        let i = network_inputs(0x29, &d, at(60), at(20), at(30), at(40));
+        assert_eq!((i.output, i.depth, i.vectors, i.exposure), (at(60), at(20), at(30), at(40)), "the host's");
+        assert_eq!((i.render, i.upscale), ([1280, 720], [1920, 1080]));
+        assert_eq!((i.vectors_scale, i.pre_exposure, i.reset), ([1280.0, 720.0], 2.0, true));
+        assert_eq!((i.hdr, i.depth_inverted, i.auto_exposure, i.vectors_at_output), (true, true, true, false));
+        let i = network_inputs(FFX_DISPLAY_RESOLUTION_MV, &d, at(60), at(20), at(30), at(40));
+        assert_eq!((i.hdr, i.depth_inverted, i.auto_exposure, i.vectors_at_output), (false, false, false, true));
     }
 }

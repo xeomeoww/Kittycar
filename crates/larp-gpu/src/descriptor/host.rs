@@ -1876,7 +1876,7 @@ impl HostHeap {
             }
             return None;
         }
-        // Original KIttycar lock-free fast path for already-published draw slots:
+        // Original VODKA lock-free fast path for already-published draw slots:
         // avoids serializing all translator threads on `self.made` mutex when
         // the slot is unchanged (`for_draw && !again`).
         #[cfg(not(feature = "diagnostics"))]
@@ -3822,8 +3822,10 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
 ///   views of that address again (`super::stage::changed`);
 /// - a host copy is made once, with its twin, before the staged view's own
 ///   host view is made of it, and is kept until the title releases the
-///   texture, which ends the views of it (`super::stage::forgot`; the
-///   textures made for placed views are kept for the run).
+///   texture, which ends the views of it (`super::stage::forgot`; a
+///   texture made for placed views is released after the pager unmaps its
+///   memory, once no submission or staged view holds its host copy:
+///   `crate::resource`'s `PlacedEvicted`).
 pub(crate) struct TextureUse {
     /// A view the title placed, as a view of the texture made for its
     /// memory or cast over it ([`placed_texture`]); none for any other view.
