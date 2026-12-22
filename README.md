@@ -3,20 +3,21 @@
   <h1>Kittycar-RDNA by Xeo</h1>
   <p>A VRAM-optimized Windows D3D12 compatibility layer and launcher tuned for AMD Radeon.</p>
   <p>
-    <a href="https://github.com/Kittycarmeow/Kittycar/releases/latest/download/Kittycar-RDNA-by-Xeo-Setup.exe"><strong>Download Windows setup</strong></a>
-    · <a href="https://github.com/Kittycarmeow/Kittycar/releases/latest/download/Kittycar-RDNA-by-Xeo-win64.zip">Portable zip</a>
-    · <a href="https://github.com/Kittycarmeow/Kittycar/releases">Release notes</a>
-    · <a href="https://github.com/Kittycarmeow/Kittycar/issues">Report an issue</a>
+    <a href="https://github.com/xeomeoww/Kittycar/releases/latest/download/Kittycar-RDNA-by-Xeo-v0.9.0-Setup.exe"><strong>Download Windows setup</strong></a>
+    · <a href="https://github.com/xeomeoww/Kittycar/releases/latest/download/Kittycar-RDNA-by-Xeo-v0.9.0-win64.zip">Portable zip</a>
+    · <a href="https://github.com/xeomeoww/Kittycar/releases">Release notes</a>
+    · <a href="https://github.com/xeomeoww/Kittycar/issues">Report an issue</a>
   </p>
 </div>
 
 Kittycar-RDNA by Xeo is a heavily optimized AMD Radeon build based on VODKA-RDNA and LarpCity — engineered for **much lower VRAM usage, sharper roads, smoother pacing, and rock-solid stability** without turning down your graphics settings.
 
-## Why Kittycar-RDNA?
+## Why Kittycar-RDNA? (`v0.9.0-kittycar`)
 
 - **~1.4–2.0 GB Lower VRAM:** Custom memory optimization cuts total VRAM dramatically on AMD Radeon GPUs with **zero visual downgrades**.
+- **Built on VODKA v0.9.0:** Driving freeze fix, smooth adaptive frame pacing, **Full-detail reflections** option, 19 updated shaders (road headlights, specular color, local shadows), night glass/window/hair flicker fixes, native 16-bit FP16 translation, and built-in Benchmark tab.
 - **Series X / High-Ultra Ready:** Even on Series X + High/Ultra settings, VRAM stays **~800 MB–1.4 GB lower** than stock `vodka-rdna` on Medium.
-- **Sharper Roads & Distance Clarity:** Restored native texture sharpness with upgraded anisotropic filtering and farther high-res mip streaming so roads stay crisp into the distance.
+- **Sharper Roads & Distance Clarity:** Restored native texture sharpness with upgraded `16x` anisotropic filtering and farther high-res mip streaming so roads stay crisp into the distance.
 - **`F8` Clean VRAM Hotkey:** Press `F8` anytime in-game (best on pause/menus) to purge unused off-screen texture cache and reclaim memory with zero visual loss.
 - **Stability First:** Zero OOM stalls, zero refusals, and smoother memory handling for long play sessions.
 - **Custom Rebrand:** Dedicated `Kittycar-RDNA by Xeo` launcher, custom cat icon, rebranded `F10` menu & in-game overlay, and matched core/launcher builds.
