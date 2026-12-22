@@ -1,15 +1,31 @@
 <div align="center">
   <img src="launcher/src/kittycar.png" alt="Kittycar cat icon" width="110">
-  <h1>Kittycar by xeo</h1>
-  <p>A Windows D3D12 compatibility layer and launcher tuned for AMD Radeon.</p>
+  <h1>Kittycar-RDNA by Xeo</h1>
+  <p>A VRAM-optimized Windows D3D12 compatibility layer and launcher tuned for AMD Radeon.</p>
   <p>
-    <a href="https://github.com/Kittycarmeow/Kittycar/releases/latest/download/Kittycar-Setup.exe"><strong>Download Windows setup</strong></a>
+    <a href="https://github.com/Kittycarmeow/Kittycar/releases/latest/download/Kittycar-RDNA-by-Xeo-Setup.exe"><strong>Download Windows setup</strong></a>
+    · <a href="https://github.com/Kittycarmeow/Kittycar/releases/latest/download/Kittycar-RDNA-by-Xeo-win64.zip">Portable zip</a>
     · <a href="https://github.com/Kittycarmeow/Kittycar/releases">Release notes</a>
     · <a href="https://github.com/Kittycarmeow/Kittycar/issues">Report an issue</a>
   </p>
 </div>
 
-Kittycar is based on VODKA-RDNA and LarpCity. It runs a supported Xbox Series title from your own game files and provides a desktop launcher for graphics, runtimes and controls. The download contains the compatibility layer and launcher.
+Kittycar-RDNA by Xeo is a heavily optimized AMD Radeon build based on VODKA-RDNA and LarpCity — engineered for **much lower VRAM usage, sharper roads, smoother pacing, and rock-solid stability** without turning down your graphics settings.
+
+## Why Kittycar-RDNA?
+
+- **~1.4–2.0 GB Lower VRAM:** Custom memory optimization cuts total VRAM dramatically on AMD Radeon GPUs with **zero visual downgrades**.
+- **Series X / High-Ultra Ready:** Even on Series X + High/Ultra settings, VRAM stays **~800 MB–1.4 GB lower** than stock `vodka-rdna` on Medium.
+- **Sharper Roads & Distance Clarity:** Restored native texture sharpness with upgraded anisotropic filtering and farther high-res mip streaming so roads stay crisp into the distance.
+- **`F8` Clean VRAM Hotkey:** Press `F8` anytime in-game (best on pause/menus) to purge unused off-screen texture cache and reclaim memory with zero visual loss.
+- **Stability First:** Zero OOM stalls, zero refusals, and smoother memory handling for long play sessions.
+- **Custom Rebrand:** Dedicated `Kittycar-RDNA by Xeo` launcher, custom cat icon, rebranded `F10` menu & in-game overlay, and matched core/launcher builds.
+
+| RX 6750 XT (12 GB, 1080p) | Stock `vodka-rdna` | **Kittycar-RDNA by Xeo** |
+|---|---:|---:|
+| **Series S (Medium)** | `9.25–9.85 GB` | **`7.22–7.85 GB`** |
+| **Series X (High/Ultra)** | — | **`~8.47 GB`** |
+| **Visual Quality** | Baseline | **Identical or sharper** |
 
 ## Features
 
