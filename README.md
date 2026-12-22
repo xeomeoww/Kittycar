@@ -3,8 +3,8 @@
   <h1>Kittycar-RDNA by Xeo</h1>
   <p>A VRAM-optimized Windows D3D12 compatibility layer and launcher tuned for AMD Radeon.</p>
   <p>
-    <a href="https://github.com/xeomeoww/Kittycar/releases/latest/download/Kittycar-RDNA-by-Xeo-v0.9.0-Setup.exe"><strong>Download Windows setup</strong></a>
-    · <a href="https://github.com/xeomeoww/Kittycar/releases/latest/download/Kittycar-RDNA-by-Xeo-v0.9.0-win64.zip">Portable zip</a>
+    <a href="https://github.com/xeomeoww/Kittycar/releases/download/v0.9.0-kittycar/Kittycar-RDNA-by-Xeo-v0.9.0-Setup.exe"><strong>Download Windows setup</strong></a>
+    · <a href="https://github.com/xeomeoww/Kittycar/releases/latest/download/Kittycar-RDNA-by-Xeo-win64.zip">Portable zip</a>
     · <a href="https://github.com/xeomeoww/Kittycar/releases">Release notes</a>
     · <a href="https://github.com/xeomeoww/Kittycar/issues">Report an issue</a>
   </p>
@@ -39,7 +39,7 @@ Kittycar-RDNA by Xeo is a heavily optimized AMD Radeon build based on VODKA-RDNA
 
 ## Quick start
 
-1. Download and run [Kittycar-Setup.exe](https://github.com/Kittycarmeow/Kittycar/releases/latest/download/Kittycar-Setup.exe). The installer is unsigned and installs for the current Windows user.
+1. Download and run [Kittycar-RDNA-by-Xeo-v0.9.0-Setup.exe](https://github.com/xeomeoww/Kittycar/releases/download/v0.9.0-kittycar/Kittycar-RDNA-by-Xeo-v0.9.0-Setup.exe). The installer is unsigned and installs for the current Windows user. For future updates, just click **Check for updates** inside the launcher.
 2. Open Kittycar and select your game folder in **Settings → Game & Paths**. If prompted, select **kittycar.exe** beside the launcher.
 3. In **Runtimes**, choose **Install All Missing**. Install **Intel XeSS** separately there if you want XeSS frame generation.
 4. Choose **Play**. The first launch can spend several minutes compiling shaders. Later launches reuse the cache.
